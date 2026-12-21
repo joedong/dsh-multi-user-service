@@ -36,7 +36,10 @@ test('native persistent PTC survives calls and member disposal releases only its
   t.after(() => scope.dispose());
   f.agent.ctx.tools.presentAs('ptc');
   b.ctx.tools.presentAs('ptc');
-  const run = (agent, code) => f.services.tools.execute({ agent, name: 'run_code', arguments: { code, description: 'Retained kernel isolation fixture' }, callId: 'persistent-' + Date.now(), signal: AbortSignal.timeout(10000) });
+  const run = async (agent, code) => {
+    const { results } = await f.services.tools.execute({ calls: [{ type: 'tool-call', id: 'persistent-' + Date.now(), name: 'run_code', arguments: JSON.stringify({ code, description: 'Retained kernel isolation fixture' }) }], agent, signal: AbortSignal.timeout(10000) });
+    return results[0]?.result;
+  };
   const aFirst = await run(f.agent, 'var retainedValue = "A_ONLY"; retainedValue');
   assert.equal(aFirst.isError, false, JSON.stringify(aFirst));
   assert.match(JSON.stringify(await run(f.agent, 'retainedValue')), /A_ONLY/);
@@ -168,7 +171,7 @@ test('native PTY provider and argv are passed through without a plugin execution
   const f = await memberExecutionFixture({ modules, parent: process.cwd() });
   t.after(() => f.close());
   const provider = f.services.subprocess;
-  const handle = await provider.spawnTerminal({ argv: ['/usr/bin/bash', '-c', `printf tty-ok > tty.txt; cat tty.txt; cat ${f.canary}`], cwd: f.cwd, cols: 80, rows: 24, terminalType: 'xterm-256color', env: {}, graceMs: 1000, signal: AbortSignal.timeout(15000) });
+  const handle = await provider.spawnTerminal({ argv: ['/bin/bash', '-c', `printf tty-ok > tty.txt; cat tty.txt; cat ${f.canary}`], cwd: f.cwd, cols: 80, rows: 24, terminalType: 'xterm-256color', env: {}, graceMs: 1000, signal: AbortSignal.timeout(15000) });
   t.after(() => handle.terminate());
   let output = '';
   const reading = (async () => { for await (const chunk of handle.output) output += chunk.toString(); })();

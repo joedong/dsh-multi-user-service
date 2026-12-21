@@ -313,7 +313,7 @@ export async function createMemberCarrier(ctx, { auth, frontendDist, memberOrigi
   // catalog, the agent presets and the permission catalog describe the Host
   // installation, never a person's data. They are answered for the member on the
   // Host's own authority; everything else still goes through the member Peer.
-  const CATALOG_ENDPOINTS = new Set(['session/modelCatalog', 'agentPresets/list', 'permissionPresets/catalog', 'llm/listProviders', 'llm/listConfigurableProviders', 'llm/discoverModels', 'settings/describe']);
+  const CATALOG_ENDPOINTS = new Set(['models/catalog', 'session/modelCatalog', 'agentPresets/list', 'permissionPresets/catalog', 'llm/listProviders', 'llm/listConfigurableProviders', 'llm/discoverModels', 'settings/describe']);
   // Host installation inventory: module names, versions and enabled state, no
   // configuration. Members consume it read-only; LAN administrators retain
   // the Host's actual management capability and use the native manager below.
@@ -324,16 +324,21 @@ export async function createMemberCarrier(ctx, { auth, frontendDist, memberOrigi
     'waitForInstall', 'cancelInstall', 'removeBundle',
   ].map(method => `pluginManager/${method}`));
   // Scheduled tasks live in one Host table and are answered on the Host's
-  // authority, but every task names the Session it prompts. A member only ever
-  // manages the tasks of its own Sessions. A current preview lease additionally
-  // permits only a stored list read; the catalog is filtered down to owned
-  // Sessions. An owner task would otherwise let a member rewrite the prompt an
-  // owner Agent runs with the full Host toolset.
+  // authority. In 0.3 every task carries a `target` (session / new_once / new)
+  // and an `involvedSessionIds` list instead of a single `sessionId`. A member
+  // only ever manages tasks whose target or involved sessions it owns. The
+  // catalog and list are filtered down to owned tasks; per-task mutations
+  // (view/edit/run/history) are pre-checked against the catalog before the
+  // Host is asked. An owner task would otherwise let a member rewrite the
+  // prompt an owner Agent runs with the full Host toolset.
   const HOST_SURFACE_ENDPOINTS = new Set([
-    'schedule/catalog', 'schedule/changed', 'schedule/delete', 'schedule/history',
-    'schedule/list', 'schedule/update',
+    'schedule/catalog', 'schedule/changed', 'schedule/create',
+    'schedule/deleteInactive', 'schedule/deliveryLimits', 'schedule/edit',
+    'schedule/history', 'schedule/list', 'schedule/run', 'schedule/view',
   ]);
-  const SCHEDULE_SESSION_ENDPOINTS = new Set(['schedule/delete', 'schedule/history', 'schedule/list', 'schedule/update']);
+  // Endpoints that need a per-task ownership check before dispatch. The
+  // catalog is read from the Host on the owner's authority and filtered here.
+  const SCHEDULE_TASK_ENDPOINTS = new Set(['schedule/view', 'schedule/edit', 'schedule/run', 'schedule/history']);
   // Members consume configured providers; provider administration stays on
   // the Host. Native UI preferences remain available to the member frontend.
   const MODEL_SETTINGS_ENDPOINTS = new Set(['settings/update', 'settings/mutate']);
@@ -516,13 +521,56 @@ async function dispatchApi(request, url, endpoint, current, peer) {
         if (typeof adopted !== 'string') pendingCwds.set(cwd, { ...pending, at: Date.now() });
       }
     }
-    if (SCHEDULE_SESSION_ENDPOINTS.has(endpoint)) {
-      const sessionId = envelopeOf(payload)?.payload?.args?.request?.sessionId;
-      const owner = typeof ownership?.ownerOf === 'function' ? ownership.ownerOf(sessionId) : undefined;
-      // A conversation preview includes stored reminder reads, never task
-      // mutation. Reuse the exact login-bound lease used by the file reader.
-      const previewRead = endpoint === 'schedule/list' && typeof sessionId === 'string' && typeof previews?.fileRoot(peer?.principal, sessionId) === 'string';
-      if (owner !== current.user.id && !previewRead) bad('MEMBER_SCHEDULE_DENIED', 'Only owned sessions allow reminder management; previews are read-only', 403);
+    // 0.3 schedule authorization: tasks are Host-wide, but members may only
+    // touch tasks whose target or involved sessions they own.
+    if (endpoint === 'schedule/deleteInactive') {
+      // Host-wide deletion of ended tasks is an owner-only operation.
+      bad('MEMBER_SCHEDULE_DENIED', 'Members may not delete inactive tasks', 403);
+    }
+    if (endpoint === 'schedule/create') {
+      // Validate the target before dispatch: session targets must be owned,
+      // new/new_once targets must have cwd inside the member home.
+      const envelope = envelopeOf(payload);
+      const target = envelope?.payload?.args?.request?.target;
+      if (target?.kind === 'session') {
+        const owner = typeof ownership?.ownerOf === 'function' ? ownership.ownerOf(target.sessionId) : undefined;
+        if (owner !== current.user.id) bad('MEMBER_SCHEDULE_DENIED', 'Members may only schedule to their own sessions', 403);
+      } else if (target?.kind === 'new' || target?.kind === 'new_once') {
+        const cwd = target.create?.cwd;
+        if (typeof cwd === 'string') {
+          const home = await memberHome(current);
+          if (cwd !== home && !cwd.startsWith(home + '/')) bad('MEMBER_SCHEDULE_DENIED', 'Member schedule targets must be inside the member home', 403);
+        }
+      }
+    }
+    if (SCHEDULE_TASK_ENDPOINTS.has(endpoint)) {
+      // Per-task endpoints require ownership check. Pre-fetch the task via
+      // the schedule service and verify the member owns the target or is
+      // involved. A conversation preview lease for the target session permits
+      // read-only access to schedule/view and schedule/history.
+      const envelope = envelopeOf(payload);
+      const taskId = envelope?.payload?.args?.request?.id;
+      const schedule = ctx.get?.('schedule');
+      if (!schedule || typeof schedule.view !== 'function') {
+        bad('MEMBER_SCHEDULE_DENIED', 'Schedule service is unavailable', 503);
+      }
+      if (typeof taskId === 'string') {
+        const task = await schedule.view({ id: taskId }).catch(() => undefined);
+        if (task && 'kind' in task) {
+          const own = new Set(typeof ownership?.sessionIdsOf === 'function' ? ownership.sessionIdsOf(current.user.id) : []);
+          const targetSessionId = task.target?.kind === 'session' ? task.target.sessionId : null;
+          const targetOwned = targetSessionId && own.has(targetSessionId);
+          const involvedOwned = Array.isArray(task.involvedSessionIds) && task.involvedSessionIds.some(id => own.has(id));
+          // Check preview lease for read-only endpoints
+          const previewRead = (endpoint === 'schedule/view' || endpoint === 'schedule/history')
+            && targetSessionId
+            && typeof previews?.fileRoot(peer?.principal, targetSessionId) === 'string';
+          if (!targetOwned && !involvedOwned && !previewRead) {
+            bad('MEMBER_SCHEDULE_DENIED', 'Members may only manage their own scheduled tasks', 403);
+          }
+        }
+        // Task not found: let the Host handle it (will return schedule_not_found).
+      }
     }
     let modelSettings = false;
     if (MODEL_SETTINGS_ENDPOINTS.has(endpoint) && !adminConfiguration) {
@@ -606,7 +654,7 @@ async function dispatchApi(request, url, endpoint, current, peer) {
       if (current.user.role !== 'admin' && body?.result?.value && typeof body.result.value === 'object') delete body.result.value.managementAvailable;
       return json(body, response.status);
     }
-    if (endpoint === 'session/modelCatalog' && response.ok && models) {
+    if ((endpoint === 'models/catalog' || endpoint === 'session/modelCatalog') && response.ok && models) {
       const body = await response.json();
       if (body?.result?.ok) body.result.value = models.catalog(current.user.id, body.result.value);
       return json(body, response.status);
@@ -620,6 +668,18 @@ async function dispatchApi(request, url, endpoint, current, peer) {
       const body = await response.json();
       if (body?.result?.ok) body.result.value.namespaces = body.result.value.namespaces.filter(row => /^ui(?:[-_.]|$)/.test(row.ns));
       return json(body, response.status);
+    }
+    if (endpoint === 'fileUploads/upload' && response.ok) {
+      // Publish upload success only after its server-private access receipt is
+      // durable. File bytes remain in the native Host attachment store.
+      const body = await response.clone().json();
+      const ref = body?.result?.value?.file;
+      if (ref?.attachmentId) {
+        const store = ctx.get?.('attachments');
+        const path = store?.fileHostPath(ref);
+        if (!attachmentAccess || typeof path !== 'string') bad('MEMBER_UPLOAD_DENIED', 'Member attachment access cannot be recorded', 503);
+        await attachmentAccess.record(current.user.id, ref.attachmentId, memberPath(path));
+      }
     }
     if (attachment && endpoint === 'session/uploadFileBinary' && response.ok) {
       // Publish upload success only after its server-private access receipt is
@@ -642,10 +702,35 @@ async function dispatchApi(request, url, endpoint, current, peer) {
       if (body?.result?.ok === false) return json(body, response.status);
       if (!Array.isArray(items)) bad('MEMBER_SCHEDULE_DENIED', 'Scheduled tasks are unavailable', 503);
       const own = new Set(typeof ownership?.sessionIdsOf === 'function' ? ownership.sessionIdsOf(current.user.id) : []);
-      body.result.value = items.filter(item => own.has(item?.sessionId));
+      body.result.value = items.filter(item => {
+        // 0.3: filter by target session or involved sessions
+        if (item?.target?.kind === 'session' && own.has(item.target.sessionId)) return true;
+        if (Array.isArray(item?.involvedSessionIds) && item.involvedSessionIds.some(id => own.has(id))) return true;
+        return false;
+      });
       const headers = new Headers(response.headers);
       headers.delete('content-length'); headers.delete('etag');
       return new Response(JSON.stringify(body), { status: response.status, headers });
+    }
+    if (endpoint === 'schedule/list' && response.ok) {
+      // 0.3 list returns { items, shown, total, limit, offset }; filter items
+      // the same way as catalog and adjust shown/total accordingly.
+      let body;
+      try { body = JSON.parse(await response.text()); } catch { body = undefined; }
+      const items = body?.result?.value?.items;
+      if (body?.result?.ok === false) return json(body, response.status);
+      if (Array.isArray(items)) {
+        const own = new Set(typeof ownership?.sessionIdsOf === 'function' ? ownership.sessionIdsOf(current.user.id) : []);
+        const filtered = items.filter(item => {
+          if (item?.target?.kind === 'session' && own.has(item.target.sessionId)) return true;
+          if (Array.isArray(item?.involvedSessionIds) && item.involvedSessionIds.some(id => own.has(id))) return true;
+          return false;
+        });
+        body.result.value = { ...body.result.value, items: filtered, shown: filtered.length, total: filtered.length };
+        const headers = new Headers(response.headers);
+        headers.delete('content-length'); headers.delete('etag');
+        return new Response(JSON.stringify(body), { status: response.status, headers });
+      }
     }
     if (endpoint === 'session/list' && response.ok) {
       // Archived conversations are dropped here as well: the client groups the
@@ -769,7 +854,7 @@ async function dispatchApi(request, url, endpoint, current, peer) {
           { kind: 'html', placement: 'head', html: '<base href="/lan/">' },
           { kind: 'html', placement: 'head', html: memberScript(current.user, current.session.csrf, policy) },
         ];
-        for (const row of ctx.webServer.collectIndexInjections()) {
+        for (const row of ctx.webServer.collectIndexInjections(peer)) {
           if (isBootRow(row) || (row?.kind === 'global' && row.name === '__DSH_REMOTE_ACCESS__')) continue;
           rows.push(row);
         }
@@ -923,8 +1008,8 @@ export async function mountMemberCarrier(ctx, options = {}, dependencies = {}) {
   catch (error) { await carrier.close(); throw error; }
   const registrations = [];
   try {
-    registrations.push(mountAdministratorEntry(ctx.webServer, options.auth, options.brandingSnapshot));
-    registrations.push(ctx.webServer.register({ kind: 'prefix', path: '/lan', handler: async (req, res) => {
+    registrations.push(mountAdministratorEntry(ctx.webServer, options.auth, ctx));
+    registrations.push(ctx.webServer.register({ kind: 'prefix', path: '/lan', auth: 'anonymous', handler: async (req, res) => {
       const control = new AbortController();
       const aborted = () => control.abort(new Error('Member HTTP disconnected'));
       req.once('aborted', aborted); res.once('close', aborted);
@@ -958,7 +1043,7 @@ export async function mountMemberCarrier(ctx, options = {}, dependencies = {}) {
       } catch (error) { if (!res.headersSent) await sendNode(errorResponse(error), res, control.signal); else res.destroy(); }
       finally { req.off('aborted', aborted); res.off('close', aborted); }
     } }));
-    registrations.push(ctx.webServer.registerUpgrade({ path: '/lan/api/remote.mux', handler: async (req, socket, head) => {
+    registrations.push(ctx.webServer.registerUpgrade({ path: '/lan/api/remote.mux', auth: 'anonymous', handler: async (req, socket, head) => {
       try {
         const request = new Request(nodeUrl(req, options.memberOrigin), { method: req.method, headers: nodeHeaders(req) });
         const { peer, authenticate } = await carrier.admitUpgrade(request);

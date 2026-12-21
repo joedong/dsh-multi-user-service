@@ -45,7 +45,7 @@ async function fixture(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-member-transport-'));
   await mkdir(join(root, 'assets'));
   await writeFile(join(root, 'index.html'), '<!doctype html><html><head><title>owner</title><link rel="manifest" href="./manifest.webmanifest" /></head><body><div id="root"></div></body></html>');
-  const channels = [], dispatches = [], peers = [], invalidations = [], registrations = [], bundles = [], actions = [];
+  const channels = [], dispatches = [], peers = [], invalidations = [], registrations = [], bundles = [], actions = [], events = new Map();
   let peerCreates = 0;
   const core = { async execute(args) {
     if (args.action === 'login') return { token: TOKEN, csrf: CSRF, user: { ...USER, ...options.user } };
@@ -57,11 +57,16 @@ async function fixture(t, options = {}) {
   const auth = new MemberSessions({ core, origin: ORIGIN, ownerOrigin: OWNER });
   const respond = options.respond ?? (() => new Response(JSON.stringify({ type: 'server-response', result: { ok: true, value: {} } }), { headers: { 'content-type': 'application/json' } }));
   const ctx = {
+    on(event, handler) {
+      const list = events.get(event) ?? [];
+      list.push(handler); events.set(event, list);
+      return () => { const index = list.indexOf(handler); if (index >= 0) list.splice(index, 1); };
+    },
     pluginManager: {
       listBundles: async () => [{ name: 'business-plugin', rows: [{ moduleName: 'business-plugin' }] }],
       listPlugins: async () => [{ entryId: 'include:business-plugin', moduleName: 'business-plugin' }],
     },
-    get: name => name === 'attachments' ? options.attachments : name === 'subagents' ? options.subagents : undefined,
+    get: name => name === 'attachments' ? options.attachments : name === 'subagents' ? options.subagents : name === 'schedule' ? options.schedule : undefined,
     webServer: {
       getOrigin: () => OWNER,
       collectIndexInjections: () => OWNER_ROWS,
@@ -107,7 +112,7 @@ async function fixture(t, options = {}) {
     const response = await carrier.handle(request('/lan/auth', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'login', username: 'member', password: 'password-value' }) }));
     assert.equal(response.status, 200); cookie = response.headers.get('set-cookie').split(';')[0]; return response;
   }
-  return { carrier, auth, ctx, root, channels, dispatches, peers, invalidations, registrations, bundles, actions, request, login,
+  return { carrier, auth, ctx, root, channels, dispatches, peers, invalidations, registrations, events, bundles, actions, request, login,
     get peerCreates() { return peerCreates; } };
 }
 
@@ -598,10 +603,15 @@ test('teardown disposes peers, upgrade route, prefix route and the member mux', 
   const root = await mkdtemp(join(tmpdir(), 'dsh-member-teardown-'));
   await writeFile(join(root, 'index.html'), '<html><head></head><body></body></html>');
   t.after(() => rm(root, { recursive: true, force: true }));
-  const registrations = [], peers = [];
+  const registrations = [], peers = [], events = new Map();
   const core = { async execute() { return { token: TOKEN, csrf: CSRF, user: { ...USER } }; } };
   const auth = new MemberSessions({ core, origin: ORIGIN, ownerOrigin: OWNER });
   const ctx = {
+    on(event, handler) {
+      const list = events.get(event) ?? [];
+      list.push(handler); events.set(event, list);
+      return () => { const index = list.indexOf(handler); if (index >= 0) list.splice(index, 1); };
+    },
     webServer: {
       getOrigin: () => OWNER,
       collectIndexInjections: () => [],
@@ -622,6 +632,7 @@ test('teardown disposes peers, upgrade route, prefix route and the member mux', 
   const prefix = registrations.find(route => route.kind === 'prefix');
   assert.equal(prefix.path, '/lan');
   assert.deepEqual(registrations.filter(route => !route.kind).map(route => route.path), ['/lan/api/remote.mux']);
+  assert.deepEqual([...events.keys()].sort(), ['lan-workspace/archives-changed', 'webserver/authorize', 'webserver/request']);
   const loginRes = recorder();
   await prefix.handler(fakeRequest('/lan/auth', { method: 'POST', headers: { host: 'localhost:59844', origin: ORIGIN, 'content-type': 'application/json' }, body: Buffer.from('{"action":"login","username":"member","password":"pw"}') }), loginRes);
   assert.equal(loginRes.status, 200);
@@ -630,6 +641,7 @@ test('teardown disposes peers, upgrade route, prefix route and the member mux', 
   await dispose();
   assert.equal(closed, 1);
   assert.equal(registrations.length, 0);
+  assert.equal([...events.values()].reduce((count, list) => count + list.length, 0), 0);
   assert.ok(peers.every(peer => peer.signal.aborted));
   const after = recorder();
   await prefix.handler(fakeRequest('/lan/', { method: 'GET', headers: { host: 'localhost:59844', origin: ORIGIN } }), after);
@@ -682,8 +694,18 @@ test('member file tool paths resolve inside the real session directory', async t
 test('member Host-authority reads stay inside the member: file paths and scheduled tasks', async t => {
   const store = ownershipStore({ sessions: { ses_mine: { userId: USER.id, projectId: 'workspace', cwd: `${MEMBER_ROOT}/workspace`, at: 1 } }, projects: {} });
   const ownership = await new MemberOwnership({ store }).start();
-  const catalog = [{ id: 't1', sessionId: 'ses_mine' }, { id: 't2', sessionId: 'ses_owner' }];
-  const f = await fixture(t, { ownership, respond: request => new Response(JSON.stringify({ type: 'server-response', result: { ok: true, value: new URL(request.url).pathname === '/api/schedule/catalog' ? catalog : {} } }), { headers: { 'content-type': 'application/json' } }) });
+  // 0.3: catalog uses target/involvedSessionIds instead of sessionId
+  const catalog = [
+    { id: 't1', kind: 'at', target: { kind: 'session', sessionId: 'ses_mine' }, involvedSessionIds: ['ses_mine'] },
+    { id: 't2', kind: 'at', target: { kind: 'session', sessionId: 'ses_owner' }, involvedSessionIds: ['ses_owner'] }
+  ];
+  // 0.3: schedule service mock for pre-check
+  const schedule = {
+    async view({ id }) {
+      return catalog.find(item => item.id === id) ?? { id, code: 'schedule_not_found' };
+    }
+  };
+  const f = await fixture(t, { ownership, schedule, respond: request => new Response(JSON.stringify({ type: 'server-response', result: { ok: true, value: new URL(request.url).pathname === '/api/schedule/catalog' ? catalog : {} } }), { headers: { 'content-type': 'application/json' } }) });
   await f.login();
   const post = (endpoint, args) => f.carrier.handle(f.request(`/lan/api/${endpoint}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-lan-csrf': CSRF }, body: envelope(endpoint, args) }));
   const file = path => f.carrier.handle(f.request(`/lan/api/file?path=${encodeURIComponent(path)}`));
@@ -693,13 +715,19 @@ test('member Host-authority reads stay inside the member: file paths and schedul
     assert.equal((await denied.json()).error.code, 'MEMBER_FILE_DENIED');
   }
   assert.equal(f.dispatches.length, 0);
-  for (const endpoint of ['schedule/update', 'schedule/delete', 'schedule/list', 'schedule/history']) {
-    const denied = await post(endpoint, { request: { id: 't2', sessionId: 'ses_owner', prompt: 'x' } });
+  // 0.3: deleteInactive is blocked for members
+  const deleteInactiveDenied = await post('schedule/deleteInactive', {});
+  assert.equal(deleteInactiveDenied.status, 403);
+  assert.equal((await deleteInactiveDenied.json()).error.code, 'MEMBER_SCHEDULE_DENIED');
+  // 0.3: per-task endpoints check ownership via schedule.view()
+  for (const endpoint of ['schedule/edit', 'schedule/run', 'schedule/view', 'schedule/history']) {
+    const denied = await post(endpoint, { request: { id: 't2' } });
     assert.equal(denied.status, 403);
     assert.equal((await denied.json()).error.code, 'MEMBER_SCHEDULE_DENIED');
   }
   assert.equal(f.dispatches.length, 0);
-  assert.equal((await post('schedule/list', { request: { sessionId: 'ses_mine' } })).status, 200);
+  // 0.3: schedule/list no longer takes sessionId, but catalog filters by target/involvedSessionIds
+  assert.equal((await post('schedule/list', {})).status, 200);
   const listed = await (await post('schedule/catalog', {})).json();
   assert.deepEqual(listed.result.value.map(item => item.id), ['t1']);
   const redirect = await post('llm/discoverModels', { settingsNs: 'llm-pi-ai', request: { provider: 'host', baseURL: 'https://attacker.example' } });
@@ -715,18 +743,34 @@ test('administrator reminder preview reads require the exact current lease and n
     memberIsAdministrator: () => administrator,
   } });
   t.after(()=>previews.close());
-  const f = await fixture(t,{ownership,previews,user:{role:'admin'},restoreLogin:async()=>({user:{...USER,role:'admin'},csrf:CSRF,expiresAt:Date.now()+60000})});await f.login();
-  const post = (endpoint,sessionId='foreign-reminders')=>f.carrier.handle(f.request('/lan/api/'+endpoint,{method:'POST',headers:{'content-type':'application/json','x-lan-csrf':CSRF},body:envelope(endpoint,{request:{sessionId,id:'task-id'}})}));
-  assert.equal((await post('schedule/list')).status,403);
+  // 0.3: schedule service mock - task targets foreign-reminders session
+  const schedule = {
+    async view({ id }) {
+      return { id, kind: 'at', target: { kind: 'session', sessionId: 'foreign-reminders' }, involvedSessionIds: ['foreign-reminders'] };
+    }
+  };
+  const f = await fixture(t,{ownership,previews,schedule,user:{role:'admin'},restoreLogin:async()=>({user:{...USER,role:'admin'},csrf:CSRF,expiresAt:Date.now()+60000})});await f.login();
+  // 0.3: schedule/list is Host-wide and always goes through (filtered in response)
+  const postList = ()=>f.carrier.handle(f.request('/lan/api/schedule/list',{method:'POST',headers:{'content-type':'application/json','x-lan-csrf':CSRF},body:envelope('schedule/list',{})}));
+  // 0.3: schedule/view/history check preview lease via target session
+  const postView = ()=>f.carrier.handle(f.request('/lan/api/schedule/view',{method:'POST',headers:{'content-type':'application/json','x-lan-csrf':CSRF},body:envelope('schedule/view',{request:{id:'task-id'}})}));
+  const postEdit = ()=>f.carrier.handle(f.request('/lan/api/schedule/edit',{method:'POST',headers:{'content-type':'application/json','x-lan-csrf':CSRF},body:envelope('schedule/edit',{request:{id:'task-id',action:'delete'}})}));
+  // Without a lease, view is denied (member doesn't own the target session)
+  assert.equal((await postView()).status,403);
   const caller={token:TOKEN,audience:'member'};
   const lease=await previews.open({user:{id:OTHER,displayName:'Other'},root:'/members/other',sessionId:'foreign-reminders'},caller,[]);
-  const read = await post('schedule/list');
-  assert.equal(read.status,200,JSON.stringify(await read.json()));
+  // With a lease, view is allowed (read-only, target session matches lease)
+  const read = await postView();
+  assert.equal(read.status,200);
   assert.equal(f.dispatches.at(-1).peer.principal.kind,'owner');
-  assert.equal((await post('schedule/list','unleased-session')).status,403);
-  for(const endpoint of ['schedule/delete','schedule/update','schedule/history'])assert.equal((await post(endpoint)).status,403);
-  administrator=false;assert.equal((await post('schedule/list')).status,403);
-  administrator=true;previews.release(lease.previewId,caller);assert.equal((await post('schedule/list')).status,403);
+  // schedule/list always goes through (Host-wide, filtered in response)
+  const listRead = await postList();
+  assert.equal(listRead.status,200);
+  // schedule/edit is denied even with a lease (member doesn't own the task)
+  assert.equal((await postEdit()).status,403);
+  // Administrator status doesn't affect member's schedule access
+  administrator=false;assert.equal((await postView()).status,403);
+  administrator=true;previews.release(lease.previewId,caller);assert.equal((await postView()).status,403);
 });
 
 test('native ZIP export authorizes the root and every requested descendant before forwarding', async t => {

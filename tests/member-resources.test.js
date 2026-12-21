@@ -17,6 +17,7 @@ test('native Loader preserves owner tools but shared MCP and unisolated plugins 
   const load = name => import(pathToFileURL(join(modules, '@deepseek-ai', name, 'lib/index.js')).href);
   const [{ Context }, { default: Loader }, { ToolRuntime }, { createScope }] = await Promise.all(['cordis', 'cordis-plugin-loader', 'dsh-tools', 'dsh-scope'].map(load));
   const root = new Context(), directory = await mkdtemp(join(tmpdir(), 'dsh-resource-access-')), log = join(directory, 'calls.jsonl');
+  root.provide('sessionProjections', { async register() { return { stateOf: () => undefined }; }, stateOf: () => undefined });
   const promptFiber = root.plugin((await load('dsh-system-prompt')).default, { includeHarnessIdentity: false, includeRuntimeContext: false }); await promptFiber.await();
   const loaderFiber = root.plugin(Loader, { baseUrl: pathToFileURL(join(modules, '@deepseek-ai/dsh/lib/index.js')).href }); await loaderFiber.await();
   let loader, origins, tools, resources;
@@ -35,12 +36,14 @@ test('native Loader preserves owner tools but shared MCP and unisolated plugins 
     ]);
     await Promise.all([...loader.entries()].map(entry => entry.fiber.await()));
     tools = ctx.get('tools'); resources = ctx.get('mcpResources');
+    const { NativeToolRegistry } = await import(pathToFileURL(join(modules, '@deepseek-ai', 'dsh-tools', 'lib/pipeline.js')).href);
+    tools.setRoot(new NativeToolRegistry());
   } }); await setup.await();
   const scopes = [], restores = [];
   t.after(async () => { for (const scope of scopes.reverse()) await scope.dispose(); for (const restore of restores.reverse()) restore(); for (const entry of [...loader.entries()].reverse()) await entry.fiber?.dispose(); await setup.dispose(); await loaderFiber.dispose(); await promptFiber.dispose(); await rm(directory, { recursive: true }); });
-  assert.equal(origins.get(tools.view().visible.get('alpha')).plugin, 'cordis:alpha');
-  assert.equal(origins.get(tools.view().visible.get('mcp__red__team__echo')).mcpServer, 'red__team');
-  assert.equal(origins.get(tools.view().visible.get('mcp__blue__echo')).plugin, '@deepseek-ai/dsh-mcp-client');
+  assert.equal(origins.get(tools.visible().get('alpha')).plugin, 'cordis:alpha');
+  assert.equal(origins.get(tools.visible().get('mcp__red__team__echo')).mcpServer, 'red__team');
+  assert.equal(origins.get(tools.visible().get('mcp__blue__echo')).plugin, '@deepseek-ai/dsh-mcp-client');
   const store = new MemoryStore(), cap = {}, core = new LanService({ store, hostCapability: cap }); await core.start(); await core.setModelCatalog([]); t.after(() => core.close());
   const password = 'synthetic-resource-password', login = await core.execute({ action: 'bootstrap', username: 'admin', displayName: 'Admin', password }, { ownerBootstrap: true, audience: 'owner' });
   const admin = { token: login.token, csrf: login.csrf, audience: 'owner' }, users = {}, agents = new Map(), ownership = await new MemberOwnership({ store: new MemoryStore() }).start();
@@ -58,14 +61,17 @@ test('native Loader preserves owner tools but shared MCP and unisolated plugins 
   const marker = Symbol.for('dsh.subagent.adjacentAgentSendMessageTool');
   Object.defineProperty(originalAlpha, marker, { value: true });
   const update = (name, access) => updateAccount(core, { action: 'admin.updateUser', userId: users[name], access }, admin);
-  const run = (name, tool, args = {}) => tools.execute({ agent: agent(name), name: tool, arguments: args, callId: 'resource-' + Date.now(), signal: AbortSignal.timeout(5000) });
+  const run = async (name, tool, args = {}) => {
+    const { results } = await tools.execute({ calls: [{ type: 'tool-call', id: 'resource-' + Date.now(), name: tool, arguments: JSON.stringify(args) }], agent: agent(name), signal: AbortSignal.timeout(5000) });
+    return results[0]?.result;
+  };
   await update('alice', { plugins: ['cordis:alpha', '@deepseek-ai/dsh-mcp-client', '@deepseek-ai/dsh-mcp-resources'], mcpServers: ['red__team'] });
   await update('bob', { plugins: ['@deepseek-ai/dsh-mcp-client', '@deepseek-ai/dsh-mcp-resources'], mcpServers: ['blue'] });
-  assert.equal(tools.view(agent('alice')).visible.has('alpha'), false, 'an administrator grant cannot turn unisolated host code into a member boundary');
+  assert.equal(tools.visible(agent('alice')).has('alpha'), false, 'an administrator grant cannot turn unisolated host code into a member boundary');
   assert.equal(tools.get('alpha'), originalAlpha, 'native definition identity is retained for the trusted owner');
   assert.equal(originalAlpha[marker], true, 'non-enumerable native messaging marker survives');
-  assert.equal(tools.schemas(agent('alice')).some(x => x.name === 'mcp__blue__echo'), false);
-  assert.equal(tools.schemas(agent('bob')).some(x => x.name === 'alpha'), false);
+  assert.equal(tools.visible(agent('alice')).has('mcp__blue__echo'), false);
+  assert.equal(tools.visible(agent('bob')).has('alpha'), false);
   assert.equal((await run('alice', 'alpha')).isError, true);
   assert.equal((await run('bob', 'alpha')).isError, true);
   await assert.rejects(originalAlpha.execute({}, { agent: agent('bob') }), { code: 'MEMBER_RESOURCE_DENIED' }, 'cached definition uses executing account');
@@ -89,5 +95,5 @@ test('native Loader preserves owner tools but shared MCP and unisolated plugins 
   const restarted = new LanService({ store, hostCapability: cap }); await restarted.start(); t.after(() => restarted.close());
   assert.deepEqual(restarted.memberAccess(users.alice, cap).mcpServers, []);
   assert.deepEqual(restarted.memberAccess(users.alice, cap).plugins, ['@deepseek-ai/dsh-mcp-client', '@deepseek-ai/dsh-mcp-resources', 'cordis:alpha']);
-  assert.equal(tools.schemas().some(x => x.name === 'mcp__blue__echo'), true, 'owner registry unchanged');
+  assert.equal(tools.visible().has('mcp__blue__echo'), true, 'owner registry unchanged');
 });

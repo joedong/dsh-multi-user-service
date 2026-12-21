@@ -7,8 +7,8 @@ export function installAdministratorDesktop(webReceiver, connectionReceiver) {
   const connection = connectionReceiver[Symbol.for('cordis.original')] ?? connectionReceiver;
   const admitted = new WeakSet(), original = connection.requestRejection;
   const descriptor = Object.getOwnPropertyDescriptor(connection, 'requestRejection');
-  const wrapper = function(request) { return admitted.has(request) ? undefined : original.call(this, request); };
-  connection.requestRejection = wrapper;
+  const wrapper = typeof original === 'function' ? function(request) { return admitted.has(request) ? undefined : original.call(this, request); } : undefined;
+  if (wrapper) connection.requestRejection = wrapper;
   return {
     async serve(request, user) {
       if (user.role !== 'admin') return new Response('Administrator required', { status: 403 });
@@ -37,12 +37,12 @@ export function installAdministratorDesktop(webReceiver, connectionReceiver) {
       let body;
       const res = { statusCode: 200, setHeader(name, value) { headers.set(name, String(value)); }, end(value) { body = value; } };
       admitted.add(req);
-      try { await route.handler(req, res); }
+      try { await route.handler(req, res, { principal: { kind: 'owner' } }); }
       finally { admitted.delete(req); req.destroy(); }
       headers.delete('set-cookie');
       return new Response(request.method === 'HEAD' ? null : body ?? null, { status: res.statusCode, headers });
     },
-    dispose() { if (connection.requestRejection === wrapper) { if (descriptor) Object.defineProperty(connection, 'requestRejection', descriptor); else delete connection.requestRejection; } },
+    dispose() { if (wrapper && connection.requestRejection === wrapper) { if (descriptor) Object.defineProperty(connection, 'requestRejection', descriptor); else delete connection.requestRejection; } },
   };
 }
 

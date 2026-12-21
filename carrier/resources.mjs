@@ -6,27 +6,37 @@ export function toolOrigin(origins, definition, context) {
 }
 
 /** Native MCP clients publish their instructions under the documented mcp:
- * section name. Filter before evaluation so denied servers do not enter model
- * context even when another server keeps the shared resource tools visible. */
+ * section name. Filter the assembled sections so denied servers do not enter
+ * model context even when another server keeps the shared resource tools visible. */
 export function installMemberMcpContext(receiver, { models, ownership, capabilities }) {
-  const service = receiver[Symbol.for('cordis.original')] ?? receiver, layers = service.layers;
-  const original = layers.merge, descriptor = Object.getOwnPropertyDescriptor(layers, 'merge');
-  const wrapper = function(scope, select) {
-    const value = original.call(this, scope, select);
+  const service = receiver[Symbol.for('cordis.original')] ?? receiver;
+  const original = service.assemble, descriptor = Object.getOwnPropertyDescriptor(service, 'assemble');
+  if (typeof original !== 'function') throw new Error('Native prompt assembly is unavailable');
+  const wrapper = async function(context = {}) {
+    const assembled = await original.call(this, context);
+    const scope = context?.scope;
     const userId = models.userOf(scope?.id) ?? ownership.bindingForCwd(scope?.session?.header?.cwd)?.userId;
-    if (!userId) return value;
+    if (!userId || !Array.isArray(assembled?.sections)) return assembled;
     const policy = capabilities.policy(userId);
-    return new Map([...value].filter(([name]) => !name.startsWith('mcp:') || capabilities.sourceAllowed(policy, { plugin: '@deepseek-ai/dsh-mcp-client', mcpServer: name.slice(4) })));
+    const sections = assembled.sections.filter(section => {
+      const name = section?.name;
+      if (typeof name !== 'string' || !name.startsWith('mcp:')) return true;
+      const server = name.slice(4).replace(/:tools$/, '');
+      return capabilities.sourceAllowed(policy, { plugin: '@deepseek-ai/dsh-mcp-client', mcpServer: server });
+    });
+    return sections.length === assembled.sections.length ? assembled : { ...assembled, sections };
   };
-  layers.merge = wrapper;
-  return () => { if (layers.merge === wrapper) { if (descriptor) Object.defineProperty(layers, 'merge', descriptor); else delete layers.merge; } };
+  service.assemble = wrapper;
+  return () => {
+    if (service.assemble === wrapper) { if (descriptor) Object.defineProperty(service, 'assemble', descriptor); else delete service.assemble; }
+  };
 }
 
 /** Apply resource grants to the native view used by schemas, SDK generation and
  * execution. Scope-local registrations receive the same check as inherited ones. */
 export function installMemberResourceTools(receiver, { models, ownership, capabilities, origins }) {
   const runtime = receiver[Symbol.for('cordis.original')] ?? receiver;
-  const original = runtime.view, descriptor = Object.getOwnPropertyDescriptor(runtime, 'view');
+  const original = runtime.visible, descriptor = Object.getOwnPropertyDescriptor(runtime, 'visible');
   const wrappers = new Map();
   if (typeof original !== 'function') throw new Error('Native tool view is unavailable');
   const wrapper = function(scope) {
@@ -35,7 +45,11 @@ export function installMemberResourceTools(receiver, { models, ownership, capabi
     const policy = userId ? capabilities.policy(userId) : null;
     const context = scope?.ctx ?? this.ctx;
     const visible = new Map();
-    for (const [name, definition] of view.visible) {
+    for (const [name, definition] of view) {
+      if (!definition || typeof definition !== 'object' || typeof definition.execute !== 'function' || typeof definition.name !== 'string') {
+        if (!userId) visible.set(name, definition);
+        continue;
+      }
       const source = toolOrigin(origins, definition, context);
       if (!wrappers.has(definition)) {
         const execute = definition.execute, executeDescriptor = Object.getOwnPropertyDescriptor(definition, 'execute');
@@ -74,11 +88,11 @@ export function installMemberResourceTools(receiver, { models, ownership, capabi
       }
       if (!userId || capabilities.sourceAllowed(policy, source)) visible.set(name, definition);
     }
-    return { ...view, visible };
+    return visible;
   };
-  runtime.view = wrapper;
+  runtime.visible = wrapper;
   return () => {
-    if (runtime.view === wrapper) { if (descriptor) Object.defineProperty(runtime, 'view', descriptor); else delete runtime.view; }
+    if (runtime.visible === wrapper) { if (descriptor) Object.defineProperty(runtime, 'visible', descriptor); else delete runtime.visible; }
     for (const restore of wrappers.values()) restore();
     wrappers.clear();
   };

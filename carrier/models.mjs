@@ -81,13 +81,22 @@ export class MemberModels {
     if (!userId) return;
     const cut = this.capture(userId);
     try {
-      const current = this.#ctx.get('sessionProjections')?.stateOf(agent.session, 'modelSelection')?.next;
+      const projections = this.#ctx.get('sessionProjections');
+      const projected = projections?.getProjections?.(agent.session, ['modelSelection'])?.values?.modelSelection;
+      const current = typeof agent.model?.current === 'function'
+        ? agent.model.current()
+        : (projected?.next ?? projections?.stateOf?.(agent.session, 'modelSelection')?.next);
       if (cut.routes.some(route => same(route, current))) return;
       const requested = current ?? this.#ctx.get('agentDefaultModel')?.currentSelection();
       const resolved = requested ? await this.#ctx.llm.resolveCallConfig(requested).catch(() => null) : null;
       cut.assertCurrent();
       const preferred = cut.routes.find(route => route.id === cut.defaultRouteId) ?? cut.routes.find(route => same(route, resolved)) ?? cut.routes[0];
-      if (preferred) originalOf(controller).agents.selectForNextRequest(agent, selectionOf(preferred));
+      if (preferred) {
+        const selection = selectionOf(preferred);
+        if (typeof agent.model?.select === 'function') agent.model.select(selection);
+        else if (typeof originalOf(controller)?.agents?.selectForNextRequest === 'function') originalOf(controller).agents.selectForNextRequest(agent, selection);
+        else throw new Error('Native model selection integration is unavailable');
+      }
     } finally { cut.close(); }
   }
   catalog(userId, source) {

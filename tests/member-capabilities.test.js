@@ -74,7 +74,9 @@ test('real native tools inherit newly registered capabilities; current account g
   let ctx, agent, bob, memberScope, bobScope, calls = 0;
   const ownership = { ownerOf: id => id === 'alice' ? f.users.alice : id === 'bob' ? f.users.bob : undefined, bindingForCwd: () => undefined };
   const capabilities = new MemberCapabilities({ core: f.core, hostCapability: f.cap, ownership });
+  const { NativeToolRegistry } = await import(pathToFileURL(join(modules, '@deepseek-ai', 'dsh-tools', 'lib/pipeline.js')).href);
   const fiber = root.plugin({ inject: ['tools'], apply(child) {
+    child.tools.setRoot(new NativeToolRegistry());
     ctx = child; agent = { id: 'alice', session: { header: { cwd: '/synthetic/alice' } } }; bob = { id: 'bob', session: { header: { cwd: '/synthetic/bob' } } };
     memberScope = createScope(child, agent); bobScope = createScope(child, bob);
     memberScope.ctx.tools.restrict({ deny: [] });
@@ -84,8 +86,11 @@ test('real native tools inherit newly registered capabilities; current account g
   await fiber.await(); t.after(async () => { await memberScope.dispose(); await bobScope.dispose(); await fiber.dispose(); });
   const register = (scope, name) => scope.tools.register({ name, description: 'Synthetic shared capability', parameters: { type: 'object', properties: {} }, output: { schema: { type: 'string' }, render: value => [{ type: 'text', text: value }] }, execute() { calls++; return 'capability-ok'; } });
   register(ctx, 'new_shared_plugin_tool'); register(memberScope.ctx, 'local_agent_tool');
-  assert.ok(ctx.tools.schemas(agent).some(row => row.name === 'new_shared_plugin_tool'));
-  const run = (name, caller = agent) => ctx.tools.execute({ callId: 'capability-' + Date.now(), agent: caller, name, arguments: {}, signal: AbortSignal.timeout(5000) });
+  assert.ok(ctx.tools.visible(agent).has('new_shared_plugin_tool'));
+  const run = async (name, caller = agent) => {
+    const { results } = await ctx.tools.execute({ calls: [{ type: 'tool-call', id: 'capability-' + Date.now(), name, arguments: '{}' }], agent: caller, signal: AbortSignal.timeout(5000) });
+    return results[0]?.result;
+  };
   await run('new_shared_plugin_tool'); assert.equal(calls, 1);
   await f.update({ tools: [] });
   await run('new_shared_plugin_tool'); await run('local_agent_tool'); assert.equal(calls, 1, 'native scoped registration cannot bypass the account guard');

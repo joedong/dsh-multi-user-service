@@ -10,7 +10,7 @@ import { createMemberBoundary, installMemberBoundary } from '../carrier/member-b
 export async function memberExecutionFixture({ modules, parent = tmpdir(), ptc = false, ptcConfig = {}, sharedDirectories = [], strict = false, prepareBinding, preparedBinding, search = false }) {
   const load = name => import(pathToFileURL(join(modules, '@deepseek-ai', name, 'lib/index.js')).href);
   const [{ Context }, { createScope, scopeParentOf }] = await Promise.all(['cordis', 'dsh-scope'].map(load));
-  const directory = await mkdtemp(join(parent, 'dsh-member-execution-'));
+  const directory = await realpath(await mkdtemp(join(parent, 'dsh-member-execution-')));
   const userId = 'usr_' + 'a'.repeat(32), home = strict ? join(directory, userId) : directory;
   if (strict) await mkdir(home, { mode: 0o700 });
   const cwd = join(home, 'workspace'), canary = join(directory, 'outside-canary');
@@ -18,7 +18,8 @@ export async function memberExecutionFixture({ modules, parent = tmpdir(), ptc =
   const root = new Context(), fibers = [];
   let memberScope, presetScope, services, agent, mode = 'workspace-write', permissionPreset = null, approvalPolicy = 'ask', closed;
   const events = [];
-  root.provide('sessionProjections', { register() {}, stateOf(session, key) { return key === 'workingDirectory' ? session.header.cwd : key === 'sandboxMode' ? mode : key === 'permissions' ? { preset: permissionPreset, sandbox: mode, approval: approvalPolicy, seeded: false } : null; } });
+  const projectionState = (session, key) => key === 'workingDirectory' ? session.header.cwd : key === 'sandboxMode' ? mode : key === 'permissions' ? { preset: permissionPreset, sandbox: mode, approval: approvalPolicy, seeded: false } : null;
+  root.provide('sessionProjections', { async register(definition) { return { stateOf: session => projectionState(session, definition?.key) }; }, stateOf: projectionState });
   const mount = async (name, config, ctx = root) => {
     const module = await load(name), fiber = ctx.plugin(module.default ?? module, config);
     fibers.push(fiber); await fiber.await();
@@ -43,6 +44,8 @@ export async function memberExecutionFixture({ modules, parent = tmpdir(), ptc =
     const harness = root.plugin({ inject: ['tools', 'fs', 'workingDirectory', 'systemPrompt', 'shell', 'shellEnv', 'sandboxPolicy', 'subprocess', 'terminalController'], async apply(ctx) {
       const preset = {};
       services = ctx;
+      const { NativeToolRegistry } = await import(pathToFileURL(join(modules, '@deepseek-ai', 'dsh-tools', 'lib', 'pipeline.js')).href);
+      ctx.tools.setRoot(new NativeToolRegistry());
       agent = { id: 'member-execution-fixture', session: { id: 'member-execution-fixture', header: { cwd }, append(type, data) {
         const event = { type, data, seq: events.length + 1 }; events.push(event);
         if (type === 'sandbox/mode') mode = data.mode;
@@ -64,7 +67,8 @@ export async function memberExecutionFixture({ modules, parent = tmpdir(), ptc =
         for (const name of ['sandbox', 'subprocess']) scope.effect(() => installMemberBoundary(ctx.get(name), { ...options, kind: name }));
       }
       scope.effect(() => installMemberFileRanges(ctx.fs, { bindingForPolicy: policy => policy.workspaceRoot === cwd ? { cwd, sharedDirectories } : undefined }));
-      scope.tools.restrict({ allow: memberToolAllow(scope.tools.schemas(scopeParentOf(agent))) });
+      const inherited = scope.tools.visible(scopeParentOf(agent));
+      scope.tools.restrict({ allow: memberToolAllow([...inherited.keys()].map(name => ({ name }))) });
       scope.tools.guard(exec => memberToolDenial(exec, { allowed, mode: ctx.sandboxPolicy.resolve({ session: agent.session }).mode }));
       scope.on('tools/pre-execute', async (exec, next) => {
         const reason = await memberPathDenial(exec, cwd, { realpath, sharedDirectories });
@@ -77,7 +81,10 @@ export async function memberExecutionFixture({ modules, parent = tmpdir(), ptc =
       provide: (name, value) => root.provide(name, value), mountService: mount,
       setMode(value) { mode = value; },
       setDirectories(value) { sharedDirectories = value; },
-      run(name, args) { return services.tools.execute({ callId: 'fixture-' + name + '-' + Date.now(), agent, name, arguments: args, signal: AbortSignal.timeout(20000) }); },
+      async run(name, args) {
+        const { results } = await services.tools.execute({ calls: [{ type: 'tool-call', id: 'fixture-' + name + '-' + Date.now(), name, arguments: JSON.stringify(args) }], agent, signal: AbortSignal.timeout(20000) });
+        return results[0]?.result;
+      },
     };
   } catch (error) { await close(); throw error; }
 }

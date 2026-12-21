@@ -46,31 +46,35 @@ export async function publicMemberAccessFixture({ modules, directory, memberPoli
   if (typeof modules !== 'string' || modules.length === 0) throw new TypeError('publicMemberAccessFixture: installed modules directory is required');
   if (typeof directory !== 'string' || directory.length === 0) throw new TypeError('publicMemberAccessFixture: a scratch directory is required');
   const load = name => import(pathToFileURL(path.join(modules, '@deepseek-ai', name, 'lib', 'index.js')).href);
-  const [{ Context }, { default: Registry }, { default: Access }, { default: Gateway }, { HostConnectionService },
-    { default: Sessions }, { default: Projections }, { default: Agents }, Jsonl, { default: Workspace },
+  const [
+    { Context }, { default: Registry }, { default: Access }, { default: Gateway }, Connection,
+    { default: Sessions }, { default: PersistedSessionData }, { default: Projections }, { default: Agents },
+    Jsonl, { default: Workspace }, { default: Storage }, StorageJson, StorageDomain,
     { default: LocalFs }, { default: Query }, { default: DefaultModel }, { default: Attachments }, { default: Uploads },
-    { default: Commands }, { default: Llm }, { default: Controller }, { DomainFacility }, { JsonStorageBackend },
-    { BackendRegistry }, { TYPERT: SessionWire }] = await Promise.all([
+    { default: Commands }, { default: Llm }, { default: Controller }, { TYPERT: SessionWire },
+    SessionModule, SessionDataModule,
+  ] = await Promise.all([
     'cordis', 'dsh-typert-registry', 'dsh-api-remote-access', 'dsh-api-gateway', 'dsh-client-connection',
-    'dsh-session', 'dsh-session-projection', 'dsh-agent', 'dsh-session-persistence-jsonl', 'dsh-workspace',
+    'dsh-session-store', 'dsh-session-data-persisted', 'dsh-session-projection', 'dsh-agent',
+    'dsh-session-persistence-jsonl', 'dsh-workspace', 'dsh-storage', 'dsh-storage-json', 'dsh-storage-domain',
     'dsh-fs-local', 'dsh-session-query', 'dsh-agent-default-model', 'dsh-attachment-local', 'dsh-client-file-upload',
-    'dsh-commands', 'dsh-llm', 'dsh-api-session-controller', 'dsh-storage-domain', 'dsh-storage-json', 'dsh-storage',
-    'dsh-api-session-controller/typert.host',
+    'dsh-commands', 'dsh-llm', 'dsh-api-session-controller', 'dsh-api-session-controller/typert.host',
+    'dsh-session', 'dsh-session-data',
   ].map(name => name.endsWith('/typert.host')
     ? import(pathToFileURL(path.join(modules, '@deepseek-ai', name.split('/')[0], 'lib/typert.host.js')).href)
     : load(name)));
 
-  const fibers = [], peers = new Map(), disposers = [];
-  let root, host, facility, backend, closed, policyBinding, fetcher;
+  const fibers = [], peers = new Map(), disposers = [], dataHandles = [];
+  let root, host, closed, policyBinding, fetcher;
 
   const close = () => closed ??= (async () => {
     const errors = [];
     for (const [label, release] of [
       ['peers', () => Promise.all([...peers.values()].reverse().map(peer => peer.dispose()))],
       ['disposers', () => Promise.all(disposers.splice(0).reverse().map(remove => remove()))],
+      ['data', () => Promise.all(dataHandles.splice(0).reverse().map(release => release()))],
       ['fibers', () => Promise.all(fibers.splice(0).reverse().map(fiber => fiber.dispose()))],
-      ['facility', () => facility?.closeAll()],
-      ['backend', () => backend?.close()],
+      ['storage', () => host?.get('storageDomain')?.closeAll()],
     ]) {
       try { await release(); } catch (error) { errors.push(Object.assign(error instanceof Error ? error : new Error(String(error)), { cleanupStage: label })); }
     }
@@ -80,11 +84,6 @@ export async function publicMemberAccessFixture({ modules, directory, memberPoli
   try {
     // One plain Context. No loader, no bootstrap registration, no kernel.
     root = new Context();
-    const storage = new BackendRegistry();
-    backend = new JsonStorageBackend(path.join(directory, 'domains'));
-    storage.register('json', backend);
-    facility = new DomainFacility({ storage: { backend: storage }, emit() {}, logger: { warn() {}, error() {} } }, { backend: 'json' });
-
     const mount = async (plugin, config) => {
       const fiber = root.plugin(plugin, config);
       fibers.push(fiber);
@@ -95,16 +94,19 @@ export async function publicMemberAccessFixture({ modules, directory, memberPoli
     // --- real public services, mounted in dependency order -------------------
     await mount(Registry);
     await mount(Access);
-    await mount({ apply(ctx) { ctx.provide('storageDomain', facility); } });
+    await mount(Storage);
+    await mount(StorageJson, { root: path.join(directory, 'storages') });
+    await mount(StorageDomain, { backend: 'json' });
     await mount(Gateway, {});
-    await mount({ apply(ctx) { new HostConnectionService(ctx, [], {}); } });
+    await mount(Connection, {});
     await mount(Sessions);
+    await mount(PersistedSessionData);
     await mount(Projections);
     await mount(Agents);
     await mount(Llm);
     await mount(DefaultModel, { provider: 'offline-member-proof', model: 'offline' });
     await mount(LocalFs, { cwd: path.join(directory, 'host') });
-    await mount(Jsonl, { root: path.join(directory, 'sessions'), compression: 'none' });
+    await mount(Jsonl, { root: path.join(directory, 'sessions'), compression: 'none', listConcurrency: 1 });
     await mount(Workspace);
     await mount(Query);
     await mount(Attachments, { dshHome: path.join(directory, 'home') });
@@ -112,7 +114,45 @@ export async function publicMemberAccessFixture({ modules, directory, memberPoli
     await mount(Uploads);
     // The real Session Remote domain and its real Host controller.
     await mount({ inject: ['typert'], apply(ctx) { ctx.typert.register(SessionWire); } });
-    await mount(Controller, { nativeOpen: false });
+    await mount(Controller, {});
+
+    await mount({
+      inject: ['typert', 'typertGateway', 'remoteAccess', 'connection', 'sessions', 'sessionData', 'sessionPersistence', 'workspaceRegistry', 'sessionQuery', 'sessionProjections', 'agents', 'llm', 'agentDefaultModel', 'attachments', 'commands', 'fileUploads', 'sessionController', 'storageDomain'],
+      apply(ctx) {
+        host = ctx;
+      },
+    });
+
+    const publish = async (data, mode = 'create') => {
+      const session = host.sessions.prepare(data, { mode });
+      await data.flush();
+      const detach = host.sessions.enter(session);
+      host.sessions.announce(session);
+      let released = false;
+      const release = async () => {
+        if (released) return;
+        released = true;
+        detach();
+        await data.close();
+      };
+      dataHandles.push(release);
+      return { session, data, release };
+    };
+    const createSession = async (id, meta = {}) => {
+      const data = await host.sessionData.create(id, meta);
+      return await publish(data, 'create');
+    };
+    const createTransientSession = async (id, meta = {}) => {
+      const header = SessionModule.buildSessionHeader(id, meta);
+      const log = SessionModule.checkSessionLog(id, header, [], 0, 'snapshot');
+      const data = new SessionDataModule.ArraySessionData(log, host.sessionData);
+      return await publish(data, 'create');
+    };
+    const forkSession = async (source, childId, { at = source.seq - 1, meta } = {}) => {
+      if (!Number.isSafeInteger(at) || at < 0) throw new RangeError('forkSession requires an explicit non-negative event boundary');
+      const data = await source.readonlyView().fork(childId, { at, ...(meta === undefined ? {} : { meta }) });
+      return await publish(data, 'create');
+    };
 
     // --- persisted Sessions, one distinct project root per member ------------
     const cwds = {};
@@ -122,13 +162,7 @@ export async function publicMemberAccessFixture({ modules, directory, memberPoli
       await fs.mkdir(cwd, { recursive: true });
       await fs.writeFile(path.join(cwd, 'README.md'), `${userId} project root\n`);
     }
-    await mount({
-      inject: ['typert', 'typertGateway', 'remoteAccess', 'connection', 'sessions', 'sessionPersistence', 'sessionQuery', 'sessionController'],
-      apply(ctx) {
-        host = ctx;
-        for (const [userId, sessionId] of Object.entries(MEMBER_SESSIONS)) ctx.sessions.create(sessionId, { meta: { cwd: cwds[userId] } });
-      },
-    });
+    for (const [userId, sessionId] of Object.entries(MEMBER_SESSIONS)) await createSession(sessionId, { cwd: cwds[userId] });
     await host.sessionPersistence.flush();
 
     // --- the ONLY authorization added by this fixture ------------------------
@@ -180,7 +214,7 @@ export async function publicMemberAccessFixture({ modules, directory, memberPoli
 
     return {
       modules, directory, host, policy, cwds, sessions: MEMBER_SESSIONS, memberPolicy,
-      peer, rpc, stream, http, close,
+      peer, rpc, stream, http, createSession, createTransientSession, forkSession, close,
       get registeredPolicy() { return policyBinding !== undefined; },
       registerPolicy() {
         if (policyBinding === undefined) {

@@ -196,6 +196,13 @@ export class LanService {
   #materializeCatalog(state, catalog) {
     const tuple = route => JSON.stringify([route.provider, route.model, route.reasoningEffort ?? null]);
     const current = new Map(catalog.map(entry => [tuple(entry), entry]));
+    // Keep the stored identifiers across catalog refreshes: a provider that
+    // reports the same model with a new id must not create a parallel route.
+    const stored = new Map();
+    for (const route of state.routes) {
+      const key = tuple(route);
+      if (!stored.has(key)) stored.set(key, route);
+    }
     const migrated = new Map();
     for (const route of state.routes) {
       const replacement = current.get(tuple(route));
@@ -208,10 +215,18 @@ export class LanService {
     }
     for (const project of state.projects) project.routeId = remap(project.routeId);
     const previous = state.routes;
-    const active = catalog.map(entry => ({ ...entry, enabled: true, default: previous.some(route => route.default && tuple(route) === tuple(entry)) }));
+    const active = catalog.map(entry => {
+      const prior = stored.get(tuple(entry));
+      return { ...entry, ...(prior === undefined ? {} : { id: prior.id }), enabled: true, default: previous.some(route => route.default && tuple(route) === tuple(entry)) };
+    });
     // Preserve unavailable routes for historical project/user references, but
-    // never dispatch them or infer an effort from an adapter default.
-    state.routes = [...active, ...previous.filter(route => !current.has(tuple(route))).map(route => ({ ...route, enabled: false, default: false }))];
+    // never dispatch them or infer an effort from an adapter default. Retain
+    // only rows still referenced by an account, invite, or project so a
+    // shrinking-and-growing catalog can never exceed the stored route bound.
+    const referenced = new Set();
+    for (const owner of [...state.users, ...state.invites]) for (const id of owner.routeIds) referenced.add(id);
+    for (const project of state.projects) referenced.add(project.routeId);
+    state.routes = [...active, ...previous.filter(route => !current.has(tuple(route)) && referenced.has(route.id)).map(route => ({ ...route, enabled: false, default: false }))];
   }
   #catalogAllows(route) {
     return this.#modelCatalog === null || this.#modelCatalog.some(entry => entry.id === route.id && entry.provider === route.provider && entry.model === route.model && entry.reasoningEffort === (route.reasoningEffort ?? null));

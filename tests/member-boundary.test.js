@@ -30,6 +30,53 @@ async function fixture(t) {
   return { root, home, cwd, other, shared, writable, secret, boundary, binding };
 }
 
+const darwinTest = { skip: process.platform !== 'darwin', timeout: 20000 };
+async function darwinFixture(t) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-strict-member-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, userId), other = join(root, 'usr_' + 'b'.repeat(32)), shared = join(root, 'shared'), writable = join(root, 'writable');
+  for (const path of [home, other, shared, writable]) await mkdir(path, { mode: 0o700 });
+  const cwd = join(home, 'workspace'); await mkdir(cwd);
+  const secret = join(other, 'private.txt'); await writeFile(secret, 'SYNTHETIC_OTHER');
+  await writeFile(join(shared, 'reference.txt'), 'SHARED_REFERENCE');
+  await writeFile(join(home, 'own.txt'), 'OWN');
+  const binding = { userId, home, cwd, sharedDirectories: [{ path: shared, mode: 'read-only' }, { path: writable, mode: 'read-write' }] };
+  return { root, home, cwd, other, shared, writable, secret, binding };
+}
+
+test('macOS Seatbelt boundary confines reads and writes to the member home and shared directories', darwinTest, async t => {
+  const f = await darwinFixture(t);
+  const boundary = await createMemberBoundary({});
+  assert.equal(boundary.snapshot().available, true, 'macOS Seatbelt must be available');
+  assert.equal(boundary.snapshot().backend, 'dsh-native-seatbelt');
+  const ro = join(f.root, 'shared-readonly'); await mkdir(ro);
+  await writeFile(join(ro, 'reference.txt'), 'RO');
+  const binding = { ...f.binding, sharedDirectories: [{ path: f.shared, mode: 'read-only' }, { path: ro, mode: 'read-only' }, { path: f.writable, mode: 'read-write' }] };
+  const program = `const fs=require('node:fs'),p=${JSON.stringify({ home: f.home, secret: f.secret, shared: f.shared, ro, writable: f.writable })};
+    const canRead=p=>{try{fs.readFileSync(p);return true}catch{return false}};
+    const canWrite=p=>{try{fs.writeFileSync(p,'written');return true}catch{return false}};
+    console.log(JSON.stringify({own:canRead(p.home+'/own.txt'),other:canRead(p.secret),shared:canRead(p.shared+'/reference.txt'),sharedWrite:canWrite(p.shared+'/changed.txt'),readonlyWrite:canWrite(p.ro+'/changed.txt'),writeAuthorized:canWrite(p.writable+'/output.txt'),homeWrite:canWrite(p.home+'/output.txt'),tmpWrite:canWrite('/tmp/seatbelt-member-probe')}));`;
+  const spec = boundary.prepare({ argv: [process.execPath, '-e', program], cwd: f.cwd, env: {} }, binding);
+  const result = spawnSync(spec.argv[0], spec.argv.slice(1), { cwd: f.cwd, env: { ...process.env, ...spec.env }, encoding: 'utf8', timeout: 15000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { own: true, other: false, shared: true, sharedWrite: false, readonlyWrite: false, writeAuthorized: true, homeWrite: true, tmpWrite: false });
+});
+
+test('macOS Seatbelt boundary keeps symlink and hard-link escapes closed and strips host secrets', darwinTest, async t => {
+  const f = await darwinFixture(t), boundary = await createMemberBoundary({});
+  await symlink(f.secret, join(f.home, 'foreign-link'));
+  const program = `const fs=require('node:fs'),p=${JSON.stringify({ home: f.home, secret: f.secret })};
+    const canRead=p=>{try{fs.readFileSync(p);return true}catch{return false}};
+    let hardlink=false;try{fs.linkSync(p.secret,p.home+'/foreign-hardlink');hardlink=true}catch{}
+    console.log(JSON.stringify({symlink:canRead(p.home+'/foreign-link'),hardlink:hardlink?canRead(p.home+'/foreign-hardlink'):false,secret:process.env.DSH_BOUNDARY_SYNTHETIC_SECRET!==undefined,home:process.env.HOME}));`;
+  const key = 'DSH_BOUNDARY_SYNTHETIC_SECRET'; process.env[key] = 'SYNTHETIC_ONLY';
+  t.after(() => { delete process.env[key]; });
+  const spec = boundary.prepare({ argv: [process.execPath, '-e', program], cwd: f.cwd, env: {} }, f.binding);
+  const result = spawnSync(spec.argv[0], spec.argv.slice(1), { cwd: f.cwd, env: { ...process.env, ...spec.env }, encoding: 'utf8', timeout: 15000 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), { symlink: false, hardlink: false, secret: false, home: f.home });
+});
+
 test('missing, partial and unsupported native enforcement fail closed before any spawn', async () => {
   for (const [platform, verdict] of [['linux', 'unusable'], ['linux', 'partial'], ['win32', 'full']]) {
     const boundary = await createMemberBoundary({ platform, native: { launcherPath: () => 'unused', probe: () => verdict } });
@@ -163,7 +210,7 @@ test('native bash, glob and grep survive asynchronous CLI preparation without wi
 
 test('the real native PTY remains usable but cannot read another account file', { ...nativeTest, timeout: 30000 }, async t => {
   const f = await memberExecutionFixture({ modules, strict: true });t.after(() => f.close());
-  const handle = await f.services.subprocess.spawnTerminal({ argv: ['/usr/bin/bash', '-c', `printf tty-ok > tty.txt; cat tty.txt; cat '${f.canary}'`], cwd: f.cwd, cols: 80, rows: 24, terminalType: 'xterm-256color', env: {}, graceMs: 1000, signal: AbortSignal.timeout(10000) });
+  const handle = await f.services.subprocess.spawnTerminal({ argv: ['/bin/bash', '-c', `printf tty-ok > tty.txt; cat tty.txt; cat '${f.canary}'`], cwd: f.cwd, cols: 80, rows: 24, terminalType: 'xterm-256color', env: {}, graceMs: 1000, signal: AbortSignal.timeout(10000) });
   t.after(() => handle.terminate()); let output = '';
   const reading = (async () => { for await (const chunk of handle.output) output += chunk.toString(); })();
   const result = await handle.done; await reading;

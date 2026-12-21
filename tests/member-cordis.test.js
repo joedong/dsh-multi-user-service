@@ -31,12 +31,14 @@ test('native Cordis client manifests, query deliveries and replies stay with the
   const a = await open('alice'), b = await open('bob');
   t.after(async () => { a.control.abort(); b.control.abort(); await a.stream.return(); await b.stream.return(); });
   const manifest = id => ({ id, description: 'Synthetic member inspect', methods: [{ name: 'read', description: 'Read fixture', inputSchema: { type: 'object' }, outputSchema: { type: 'string' } }] });
+  const hostProviders = registry.list().map(x => x.id);
+  assert.ok(hostProviders.includes('Service') && hostProviders.includes('Runtime'), 'stock Host inspect providers are present');
   assert.equal((await f.http('alice', 'dynamicCordisRunner/syncInspectManifest', { providers: [manifest('a')] })).result.ok, true);
   assert.equal((await f.http('bob', 'dynamicCordisRunner/syncInspectManifest', { providers: [manifest('b')] })).result.ok, true);
-  assert.deepEqual(registry.list(), [], 'member sync leaves owner mirror alone');
+  assert.deepEqual(registry.list().map(x => x.id), hostProviders, 'member sync leaves owner mirror alone');
   const actor = id => ({ id });
   const list = id => f.host.get('agents').withInitiator(actor(id), () => registry.list().map(x => x.id));
-  assert.deepEqual(list('alice-session'), ['a']); assert.deepEqual(list('bob-session'), ['b']);
+  assert.deepEqual(list('alice-session'), [...hostProviders, 'a']); assert.deepEqual(list('bob-session'), [...hostProviders, 'b']);
   const emit = f.host.on('cordis/inspect-query', request => gateway.broadcastRemoteEvent({ event: 'cordis/inspect-query', args: [request] })); t.after(emit);
   const pending = registry.query('client', 'a', 'read', {}, actor('alice-session'), AbortSignal.timeout(3000));
   const frame = (await a.stream.next()).value;

@@ -103,7 +103,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     cleanup.push(() => previewFiles.dispose());
     cleanup.push(() => previewHistory.dispose());
     const administration = new Administration({ core, ownership: { entriesOf: id => ownership.entriesOf(id) }, homes, previews, recycleStore: await open(prefix + '_recycle'),
-      sessions: { list: request => contentCall('session/list', { _request: request }), inspect: (...args) => ctx.get('sessionController').inspect(...args),
+      sessions: { list: request => contentCall('session/list', { _request: request }), inspect: (...args) => ctx.get('sessionQuery').readSession(...args),
         rename: request => renameNativeSession({ ctx, normalizeTitle: normalizeSessionTitle, publish: publishAdministrativeTitle }, request),
         cancel: request => { const agent = ctx.agents.get(request.sessionId); agent?.cancel({ kind: 'user' }, { keepInbox: true }); return { accepted: Boolean(agent) }; } },
       archiveChanged: (userId, ids) => ctx.emit('lan-workspace/archives-changed', userId, ids) });
@@ -244,7 +244,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     const updateHomeDirectory = createHomeDirectoryController({ core, homes });
     let auth;
     const initialHomePolicy = await homes.policy();
-    const setup = await new ServerSetup({ store: await open(prefix + '_setup'), core, homes, origin: memberOrigin, ownerOrigin, aliases: config.memberAliases, recommendedRoot: initialHomePolicy.root ? posix.join(posix.dirname(initialHomePolicy.root), 'dsh-shared') : null,
+    const setup = await new ServerSetup({ store: await open(prefix + '_setup'), core, homes, origin: memberOrigin, ownerOrigin, aliases: config.memberAliases, fixedOrigin: typeof config.memberOrigin === 'string' && config.memberOrigin !== '', recommendedRoot: initialHomePolicy.root ? posix.join(posix.dirname(initialHomePolicy.root), 'dsh-shared') : null,
       validateDirectories: (rows, privateRoot) => resolveSharedDirectories(rows, { protectedRoots: [...protectedRoots, ...ownership.privateRoots(), privateRoot], readonlyRoots: runtimePaths, strict: true }),
       modelVariants: () => catalog?.status().available ?? 0,
       onConfigured: origin => { if (origin !== memberOrigin) auth.addAliases([origin]); },
@@ -265,6 +265,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
       revisions: ids => nativeUsageRevisions(ids, { sessions: ctx.sessions, persistence: ctx.get('sessionPersistence') }),
     });
     const { RemoteError } = await import(pathToFileURL(resolveHostPackage('@deepseek-ai/dsh-typert-protocol')).href);
+    const { NativeToolRegistry } = await import(pathToFileURL(resolveHostPackage('@deepseek-ai/dsh-tools/pipeline')).href);
     let backup;
     const backupAgents = new Map();
     const protectBackupAgent = agent => {
@@ -344,11 +345,20 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
       ensureSkills(ctx.get('agentPresets')?.serviceFor(agent, 'skills') ?? scope.get('skills'));
       scope.effect(() => {
         const policy = capabilities.policy(binding.userId);
-        const inherited = scope.tools.schemas(scopeParentOf(agent));
+        const visible = scope.tools.visible(scopeParentOf(agent));
+        const inherited = [...visible.keys()].map(name => ({ name }));
         const names = memberToolAllow(inherited);
         const allow = names.filter(name => capabilities.toolAllowed(policy, name, agent));
+        let currentTools = [];
+        try { currentTools = scope.tools.getAll(agent); } catch { /* no root selected yet: install a native root below */ }
+        const nativeRoot = Array.isArray(currentTools) && currentTools.some(row => row?.name !== 'run_code');
+        const forceNative = [];
+        if (!capabilities.toolAllowed(policy, 'run_code', agent) && !nativeRoot) {
+          try { forceNative.push(scope.tools.setRoot(new NativeToolRegistry())); }
+          catch { /* an existing agent-scoped root stays guarded by restrict and guard */ }
+        }
         const disposers = [
-          ...(!capabilities.toolAllowed(policy, 'run_code', agent) && scope.tools.modeFor(agent) !== 'native' ? [scope.tools.presentAs('native')] : []),
+          ...forceNative,
           scope.tools.restrict(policy.toolMode === 'whitelist' ? { allow } : { deny: names.filter(name => !allow.includes(name)) }),
           scope.tools.guard(exec => capabilities.toolDenial(exec, modeOf(exec?.agent?.session ?? agent.session))),
           scope.on('tools/pre-execute', async (exec, next) => {
@@ -367,11 +377,15 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
       let toolCatalog, skillCatalog, agentPresetCatalog, permissionPresetCatalog, pluginCatalog, mcpCatalog, cliCatalog, unAttributedTools, skillCatalogComplete = true;
       if (withCatalog && (snapshot.admin || snapshot.preferences)) {
         cliCatalog = [...(ctx.get('lanCliTools')?.catalog() ?? []), ...(await ctx.get('lanCliTools')?.execution?.catalog() ?? [])];
-        const names = new Set(ctx.tools.schemas().map(row => row.name));
+        const names = new Set();
+        try { for (const name of ctx.tools.visible().keys()) names.add(name); } catch { /* unavailable tool view leaves the catalog empty */ }
         const skills = new Map();
         const plugins = new Map(), servers = new Set(), unknown = new Set();
         const collectResources = (context, scope) => {
-          for (const definition of context.tools.view(scope).visible.values()) {
+          let visible;
+          try { visible = context.tools.visible(scope); } catch { visible = new Map(); }
+          for (const [visibleName, definition] of visible) {
+            if (!definition || typeof definition !== 'object' || typeof definition.name !== 'string' || typeof definition.execute !== 'function') { unknown.add(visibleName); continue; }
             const source = toolOrigin(origins, definition, context);
             if (!source) { unknown.add(definition.name); continue; }
             const entry = plugins.get(source.plugin) ?? { id: source.plugin, label: source.plugin, tools: new Set() };
@@ -390,7 +404,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
           const cold = createScope(ctx, {}, { parent: lease.key });
           try {
             collectResources(cold.ctx, lease.key);
-            for (const row of ctx.tools.schemas(lease.key)) names.add(row.name);
+            try { for (const name of ctx.tools.visible(lease.key).keys()) names.add(name); } catch { /* no visible tools in this scope */ }
             const service = presets.serviceFor({ ctx: cold.ctx }, 'skills') ?? ctx.get('skills');
             if (service) {
               try {
@@ -523,6 +537,22 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
       onOwnerAction: request => typeof ownerBridge.current === 'function' ? ownerBridge.current(request) : new Response(null, { status: 503 }),
     });
     timer = setInterval(() => { void auth.sweep(); }, 5000); timer.unref?.();
+    // The LAN address can change while the server runs (DHCP or a network
+    // move). Follow it: keep the auth alias list and the advertised member URL
+    // on the current detected address without producing a new server origin.
+    const refreshEntry = () => {
+      if (disposed) return;
+      let current;
+      try { current = memberEntry({ ownerOrigin, memberOrigin: config.memberOrigin }); } catch { return; }
+      const nextOrigin = new URL(current).origin;
+      try { if (!auth.origins.has(new URL(nextOrigin).host)) auth.addAliases([nextOrigin]); } catch { return; }
+      void setup.adoptOrigin(nextOrigin).then(changed => {
+        if (changed) ctx.remoteAccess.invalidate();
+      }).catch(() => {});
+    };
+    const entryTimer = setInterval(refreshEntry, 15_000);
+    entryTimer.unref?.();
+    cleanup.push(() => clearInterval(entryTimer));
     return { get memberOrigin() { return setup.state.memberOrigin; }, projects, auth, runtime, homes, ownership, homeSnapshot, validateAccess, updateHomeDirectory,
       setupSnapshot: () => setup.snapshot(), completeSetup: (request, caller) => setup.complete(request, caller), prepareRequest: request => setup.defaults(request),
       brandingSnapshot: () => branding.snapshot(), updateBranding: (request, caller) => branding.update(request, caller),

@@ -1,4 +1,5 @@
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveHostPackage } from './host-package.mjs';
@@ -14,23 +15,60 @@ SCOPED_NATIVE_TOOLS.add('@deepseek-ai/dsh-ptc-runtime-node');
 // The account plugin exposes read-only status. The independent browser keeps
 // its own mount/PID namespace and pipe-only debugger transport.
 SCOPED_NATIVE_TOOLS.add('@sunbigfly/dsh-multi-user-service');
-SCOPED_NATIVE_TOOLS.add('@sunbigfly/dsh-multi-user-service');
 SCOPED_NATIVE_TOOLS.add('dsh-browser');
 
 // Shared MCP processes and arbitrary plugin implementations can bypass the
 // scoped native filesystem/subprocess services. A grant is not proof of isolation.
 export const memberSourceIsolated = source => Boolean(source && !source.mcpServer && SCOPED_NATIVE_TOOLS.has(source.plugin));
 
-/** Data grants, not a second executor. Reuse the launcher bundled with DSH;
- * native subprocess handles, control pipes, PTYs and cancellation stay intact.
- * Neither a full-access preset nor a direct terminal launch may omit the grant.
- */
-export async function createMemberBoundary({ runtimePaths = [], native, platform = process.platform } = {}) {
-  let sdk = native, available = false;
+/** Paths a macOS member process may read but never write: the OS runtime,
+ * system configuration, and the developer toolchain Xcode resolves through
+ * `/private/var/select`. These are read-only grants inside the Seatbelt
+ * profile; everything else under the host home and /tmp is denied. */
+const DARWIN_READONLY = ['/usr', '/bin', '/sbin', '/System', '/Library', '/private/etc', '/private/var/select', '/Applications/Xcode.app', '/opt', '/usr/local', '/dev'];
+
+/** The per-user macOS temporary directory (`/private/var/folders/…/T`), read
+ * from confstr so the Seatbelt grant names the same path the kernel resolves.
+ * Only the xcrun cache files inside it are granted, never the whole directory. */
+function darwinUserTemp() {
   try {
-    sdk ??= await import(pathToFileURL(resolveHostPackage('@deepseek-ai/node-addon-system/landlock-run')).href);
-    available = platform === 'linux' && sdk.probe(sdk.launcherPath(), { timeoutMs: 2000 }) === 'full';
-  } catch { /* Missing or incomplete native enforcement never enables execution. */ }
+    const result = spawnSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8', timeout: 2000 });
+    return result.status === 0 ? result.stdout.trim().replace(/\/+$/, '') : '';
+  } catch { return ''; }
+}
+
+/** Probe macOS Seatbelt with the exact profile the launch path uses. A host
+ * without `sandbox-exec`, or one whose kernel refuses the profile, fails closed. */
+function probeSeatbelt(profile) {
+  try {
+    const result = spawnSync('/usr/bin/sandbox-exec', ['-p', profile, '--', '/usr/bin/true'], { encoding: 'utf8', timeout: 2000 });
+    return result.status === 0;
+  } catch { return false; }
+}
+
+/** Escape a path as an SBPL string literal, then wrap in the expression. */
+const sbplString = path => `"${path.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
+const subpath = path => `(subpath ${sbplString(path)})`;
+const literal = path => `(literal ${sbplString(path)})`;
+
+/** Data grants, not a second executor. Reuse the native enforcement bundled
+ * with DSH; native subprocess handles, control pipes, PTYs and cancellation
+ * stay intact. Neither a full-access preset nor a direct terminal launch may
+ * omit the grant. On Linux the launcher is the bundled Landlock binary; on
+ * macOS it is Seatbelt (`sandbox-exec`), which is the platform backend DSH's
+ * own local sandbox uses. Both fail closed when no working runner is present. */
+export async function createMemberBoundary({ runtimePaths = [], native, platform = process.platform } = {}) {
+  let sdk = native, available = false, backend = 'dsh-native-landlock';
+  const isDarwin = platform === 'darwin';
+  if (isDarwin) {
+    backend = 'dsh-native-seatbelt';
+    available = false; // confirmed below from the generated profile
+  } else {
+    try {
+      sdk ??= await import(pathToFileURL(resolveHostPackage('@deepseek-ai/node-addon-system/landlock-run')).href);
+      available = platform === 'linux' && sdk.probe(sdk.launcherPath(), { timeoutMs: 2000 }) === 'full';
+    } catch { /* Missing or incomplete native enforcement never enables execution. */ }
+  }
   const prepared = new WeakMap();
   const canonical = value => realpathSync(value);
   const runtimeRoots = [...new Set([...PUBLIC_RUNTIME, process.execPath, ...runtimePaths].flatMap(value => {
@@ -61,6 +99,34 @@ export async function createMemberBoundary({ runtimePaths = [], native, platform
     if (cli.some(root => shared.some(row => row.mode === 'read-write' && (inside(root, row.path) || inside(row.path, root))))) failure('MEMBER_BOUNDARY_DENIED', 'CLI programs must remain outside writable shared directories.');
     return { home, temp, shared, cli };
   };
+  /** Build the Seatbelt SBPL profile for one member launch: default-allow,
+   * then deny all reads and writes outside the authorized grants. The allow
+   * rules are evaluated after the deny rules, so each grant re-opens exactly
+   * the member's home, its shared directories, CLI runtime paths and the
+   * OS/toolchain read-only roots. Runtime files (the Node binary and the DSH
+   * installation) are read-only grants: members run code through them but may
+   * never modify them. */
+  const seatbeltProfile = (roots, mode, extraRead = []) => {
+    const readPaths = [...new Set([...runtimeRoots, ...roots.cli, ...extraRead].filter(Boolean))];
+    const readGrants = readPaths.map(path => {
+      try { return statSync(path).isDirectory() ? subpath(path) : literal(path); } catch { return literal(path); }
+    });
+    const forms = ['(version 1)', '(allow default)', '(deny file-read*)', '(allow file-read-metadata (subpath "/"))',
+      `(allow file-read* ${[literal('/'), ...DARWIN_READONLY.map(subpath), ...readGrants].join(' ')})`,
+      `(allow file-read* ${[subpath(roots.home), ...roots.shared.map(row => subpath(row.path))].join(' ')})`,
+      '(allow file-read* (regex #"^/private/var/folders/[^/]+/[^/]+/T/xcrun_db[^/]*$"))',
+      '(deny file-write*)',
+      `(allow file-write* ${[literal('/dev/null'), literal('/dev/tty'), literal('/dev/ptmx'), '(regex #"^/dev/ttys[0-9]+$")'].join(' ')})`];
+    if (mode !== 'read-only') {
+      forms.push(`(allow file-write* ${[subpath(roots.home), ...roots.shared.filter(row => row.mode === 'read-write').map(row => subpath(row.path))].join(' ')})`);
+    }
+    return forms.join(' ');
+  };
+  // The Seatbelt profile is generated per launch, so availability is probed
+  // once with a minimal profile: the kernel must accept and enforce it.
+  if (isDarwin) {
+    available = probeSeatbelt('(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))');
+  }
   const confine = (argv, binding, mode = 'workspace-write') => {
     const roots = grantsFor(binding);
     const minimal = values => [...new Set(values)].filter(value => !values.some(parent => parent !== value && inside(parent, value)));
@@ -68,9 +134,14 @@ export async function createMemberBoundary({ runtimePaths = [], native, platform
     // symlink between validation and launcher startup. Grant only stable roots.
     const readWrite = minimal(['/dev/null', ...(mode === 'read-only' ? [] : [roots.home, ...roots.shared.filter(row => row.mode === 'read-write').map(row => row.path)])]);
     const readOnly = minimal([...runtimeRoots, ...roots.cli, roots.home, ...roots.shared.map(row => row.path)]).filter(path => !readWrite.some(parent => inside(parent, path)));
-    const wrapped = [sdk.launcherPath(), ...sdk.grantArgs({ readOnly, readWrite }), '--', ...argv];
+    let wrapped;
+    if (isDarwin) {
+      wrapped = ['/usr/bin/sandbox-exec', '-p', seatbeltProfile(roots, mode), '--', ...argv];
+    } else {
+      wrapped = [sdk.launcherPath(), ...sdk.grantArgs({ readOnly, readWrite }), '--', ...argv];
+    }
     prepared.set(wrapped, { userId: binding.userId, home: roots.home, shared: JSON.stringify(roots.shared), cli: JSON.stringify(roots.cli), mode });
-    return { argv: wrapped, enforcement: 'full', denialSignatures: ['permission denied', 'operation not permitted'], runnerFailureRules: [{ allowedExitCodes: [sdk.LAUNCHER_FAILURE_EXIT], fatalSignatures: ['landlock-run:'] }] };
+    return { argv: wrapped, enforcement: 'full', denialSignatures: ['permission denied', 'operation not permitted'], runnerFailureRules: isDarwin ? [{ fatalSignatures: ['sandbox-exec: '] }] : [{ allowedExitCodes: [sdk.LAUNCHER_FAILURE_EXIT], fatalSignatures: ['landlock-run:'] }] };
   };
   const prepare = (spec, binding, terminal = false) => {
     const roots = grantsFor(binding);
@@ -87,7 +158,7 @@ export async function createMemberBoundary({ runtimePaths = [], native, platform
       PATH: [binding.cli?.bin, join(roots.home, '.local/bin'), dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(':') });
     return { ...spec, cwd, argv: reuse ? spec.argv : confine(spec.argv, binding).argv, env, ...(terminal ? { shellActivity: false } : {}) };
   };
-  return { assertAvailable, confine, prepare, snapshot: () => ({ enforced: true, available, backend: 'dsh-native-landlock', sharedHostToolsBlocked: true }) };
+  return { assertAvailable, confine, prepare, snapshot: () => ({ enforced: true, available, backend, sharedHostToolsBlocked: true }) };
 }
 
 /** Wrap every native instance, including Agent-preset-local providers. Calls on

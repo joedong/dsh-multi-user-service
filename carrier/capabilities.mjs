@@ -148,6 +148,9 @@ export class MemberCapabilities {
     if ((!policy.terminal || !policy.files) && endpoint.startsWith('terminal/')) denied();
     if (!policy.files && /^(?:workspaceFiles|directoryPicker)\//.test(endpoint)) denied();
     if (!policy.attachments && /^(?:session\/(?:upload|attachment)|attachments\/)/.test(endpoint)) denied();
+    // 0.3: schedule endpoints include create/edit/view/run/history/deleteInactive/deliveryLimits
+    // 0.3: schedule endpoints include create/edit/view/run/history/deleteInactive/deliveryLimits
+    // 0.3: schedule endpoints include create/edit/view/run/history/deleteInactive/deliveryLimits
     if (!policy.tasks && /^(?:schedule|workflow|jobs?)\//.test(endpoint)) denied();
     if (!policy.subagents && /^(?:session\/fork|subagents?\/)/.test(endpoint)) denied();
     if (!policy.interactions && /^(?:userQuestions|approval)\//.test(endpoint)) denied();

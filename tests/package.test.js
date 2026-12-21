@@ -70,12 +70,12 @@ test('patch only inserts its additive pilot without overriding existing profile 
 
 test('marketplace compatibility only authorizes the verified full DSH release', async () => {
   const pkg = JSON.parse(await text('package.json'));
-  assert.equal(pkg.engines.dsh, '0.2.1-rc.2');
+  assert.equal(pkg.engines.dsh, '0.3.0-rc.4');
   assert.equal(pkg.dsh.compatibility.dsh, pkg.engines.dsh);
   assert.equal(pkg.dsh.compatibility.node, pkg.engines.node);
   assert.deepEqual(pkg.dsh.compatibility.profiles, ['web']);
   assert.deepEqual(pkg.dsh.compatibility.dshReleases, {
-    '0.2.1-rc.1': 'unknown', '0.2.1-rc.2': 'compatible', '0.2.1-rc.3': 'unknown',
+    '0.3.0-rc.3': 'unknown', '0.3.0-rc.4': 'compatible',
   });
   assert.ok(pkg.files.includes('docs/store-verification.md'));
   assert.match(await text('docs/store-verification.md'), /Patch service injection requires an explicit supported additive contract/);

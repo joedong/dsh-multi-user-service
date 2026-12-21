@@ -36,7 +36,7 @@ async function fixture(t, options = {}) {
   await mkdir(join(root, 'assets'));
   await writeFile(join(root, 'index.html'), '<!doctype html><html><head><base href="./"><script type="module" src="./assets/app.js"></script></head><body><div id="root"></div></body></html>');
   await writeFile(join(root, 'assets/app.js'), 'export const originalShell = true;');
-  const calls = [], peers = [], registrations = [], actions = [], bundles = [], dispatches = [], channels = [];
+  const calls = [], peers = [], registrations = [], actions = [], bundles = [], dispatches = [], channels = [], events = new Map();
   let disabled = false, peerCreates = 0;
   const user = { ...USER, ...options.user };
   const core = { async execute(args, caller) {
@@ -49,6 +49,11 @@ async function fixture(t, options = {}) {
   const auth = new MemberSessions({ core, origin: ORIGIN, ownerOrigin: OWNER });
   const streams = [];
   const ctx = {
+    on(event, handler) {
+      const list = events.get(event) ?? [];
+      list.push(handler); events.set(event, list);
+      return () => { const index = list.indexOf(handler); if (index >= 0) list.splice(index, 1); };
+    },
     webServer: {
       getOrigin: () => OWNER,
       collectIndexInjections: () => OWNER_ROWS,
@@ -94,7 +99,7 @@ async function fixture(t, options = {}) {
   let cookie;
   const headers = { host: 'localhost:59844', origin: ORIGIN, 'sec-fetch-site': 'same-origin' };
   function request(path, init = {}) { return new Request(ORIGIN + path, { ...init, headers: { ...headers, ...(cookie ? { cookie } : {}), ...init.headers } }); }
-  return { carrier, auth, ctx, root, calls, peers, registrations, actions, bundles, dispatches, channels, streams, headers, request,
+  return { carrier, auth, ctx, root, calls, peers, registrations, events, actions, bundles, dispatches, channels, streams, headers, request,
     disable() { disabled = true; }, get peerCreates() { return peerCreates; },
     async login() {
       const response = await carrier.handle(request('/lan/auth', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'login', username: 'member', password: 'password-value' }) }));
@@ -434,11 +439,16 @@ test('Node HTTP bridge validates raw authority/path and size before reading untr
   assert.equal(login.status, 200); assert.ok(Array.isArray(login.headers['set-cookie'])); assert.equal(login.text().includes(TOKEN), false);
 });
 
-test('mount registers the protected root, own prefix and exact upgrade, and fully disposes', async t => {
+test('mount registers the request-waterfall entry, own prefix and exact upgrade, and fully disposes', async t => {
   const f = await fixture(t); let muxClosed = 0;
   await f.login();
+  const listenersBefore = [...f.events.values()].reduce((count, list) => count + list.length, 0);
   const dispose = await mountMemberCarrier(f.ctx, { auth: f.auth, frontendDist: f.root, memberOrigin: ORIGIN }, { mux: { handleUpgrade() {}, async close() { muxClosed++; } } });
-  assert.deepEqual(f.registrations.map(({ kind, path }) => ({ kind, path })), [{ kind: 'exact', path: '/' }, { kind: 'prefix', path: '/lan' }, { kind: undefined, path: '/lan/api/remote.mux' }]);
+  assert.deepEqual(f.registrations.map(({ kind, path }) => ({ kind, path })), [{ kind: 'prefix', path: '/lan' }, { kind: undefined, path: '/lan/api/remote.mux' }]);
+  assert.deepEqual([...f.events.keys()].sort(), ['lan-workspace/archives-changed', 'webserver/authorize', 'webserver/request']);
   await dispose(); await dispose(); assert.equal(muxClosed, 1); assert.equal(f.registrations.length, 0);
+  assert.equal([...f.events.values()].reduce((count, list) => count + list.length, 0), listenersBefore);
+  assert.equal((f.events.get('webserver/authorize') ?? []).length, 0);
+  assert.equal((f.events.get('webserver/request') ?? []).length, 0);
   assert.ok(f.peers.every(peer => peer.signal.aborted));
 });

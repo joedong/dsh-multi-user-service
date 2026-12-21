@@ -97,3 +97,21 @@ test('existing installations keep member access and settings when the setup doma
   assert.equal((await f.auth.login('login', { username: 'member', password })).user.username, 'member');
   await assert.rejects(f.complete(), { code: 'SETUP_CONFLICT' });
 });
+
+test('an automatically detected IP entry follows an address change while a chosen hostname stays fixed', async t => {
+  const store = new MemoryStore();
+  await store.save({ version: 1, revision: 1, required: false, memberOrigin: 'http://192.168.1.20:18620', sharedDirectories: [], completedAt: 1000 });
+  const core = { runAdministratorOperation: async (caller, work) => work({ users: [] }) };
+  const homes = { policy: async () => ({ root: '/srv/member-data', revision: 0 }), synchronize: async () => {}, update: async () => {} };
+  const next = await new ServerSetup({ store, core, homes, origin: 'http://192.168.9.9:18620', ownerOrigin: 'http://127.0.0.1:18620', validateDirectories: async () => {} }).start({ users: [{ id: 'usr_x' }] });
+  assert.equal(next.snapshot().memberOrigin, 'http://192.168.9.9:18620', 'detected IP entry refreshes on restart');
+  assert.equal((await store.load()).memberOrigin, 'http://192.168.9.9:18620');
+  assert.equal(await next.adoptOrigin('http://192.168.10.10:18620'), true, 'runtime detection adopts a new LAN address');
+  assert.equal(next.snapshot().memberOrigin, 'http://192.168.10.10:18620');
+  await store.save({ version: 1, revision: 1, required: false, memberOrigin: 'http://team-server.local:18620', sharedDirectories: [], completedAt: 1000 });
+  const named = await new ServerSetup({ store, core, homes, origin: 'http://192.168.9.9:18620', ownerOrigin: 'http://127.0.0.1:18620', validateDirectories: async () => {} }).start({ users: [{ id: 'usr_x' }] });
+  assert.equal(named.snapshot().memberOrigin, 'http://team-server.local:18620', 'a chosen hostname is never rewritten');
+  assert.equal(await named.adoptOrigin('http://192.168.10.10:18620'), false);
+  const fixed = await new ServerSetup({ store, core, homes, origin: 'http://192.168.9.9:18620', ownerOrigin: 'http://127.0.0.1:18620', fixedOrigin: true, validateDirectories: async () => {} }).start({ users: [{ id: 'usr_x' }] });
+  assert.equal(await fixed.adoptOrigin('http://192.168.10.10:18620'), false, 'an explicit memberOrigin override stays fixed');
+});

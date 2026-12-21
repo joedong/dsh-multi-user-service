@@ -86,6 +86,7 @@ async function nativeFixture(t, { thinkingDefault = 'high' } = {}) {
   const root = new Context(), llmFiber = root.plugin(brands.default);
   await llmFiber.await();
   t.after(() => llmFiber.dispose());
+  root.provide('sessionProjections', { async register() { return { stateOf: () => ({ openTurnStartSeq: null }) }; }, stateOf: () => undefined });
   const agents = new Map(), ownership = await new MemberOwnership({ store: new MemoryStore() }).start();
   for (const name of ['alice', 'bob']) {
     const id = 'session-' + name, cwd = '/synthetic/' + name;
@@ -225,13 +226,14 @@ test('new native Sessions inherit the resolved host default and retain an allowe
   await updateAccount(f.core, { action: 'admin.updateUser', userId: f.users.alice, modelAccess: 'inherit' }, f.admin);
   let next;
   f.ctx.get = name => name === 'agentDefaultModel' ? { currentSelection: () => ({ provider: 'fixture', model: 'think' }) } : name === 'sessionProjections' ? { stateOf: () => ({ next }) } : undefined;
-  const controller = { agents: { selectForNextRequest: (_, choice) => selections.push(choice) } }, agent = f.agents.get('session-alice');
-  await f.models.initialize(agent, controller);
+  const agent = f.agents.get('session-alice');
+  agent.model = { current: () => next, select(choice) { selections.push(choice); next = choice; } };
+  await f.models.initialize(agent);
   assert.deepEqual(selections, [{ provider: 'fixture', model: 'think', reasoningEffort: 'high' }]);
   next = { provider: 'fixture', model: 'think', reasoningEffort: 'low' };
-  await f.models.initialize(agent, controller); assert.equal(selections.length, 1);
+  await f.models.initialize(agent); assert.equal(selections.length, 1);
   await updateAccount(f.core, { action: 'admin.updateUser', userId: f.users.alice, modelAccess: 'custom', routeIds: [] }, f.admin);
-  await f.models.initialize(agent, controller); assert.equal(selections.length, 1);
+  await f.models.initialize(agent); assert.equal(selections.length, 1);
   assert.throws(() => f.models.assertAvailable(f.users.alice), { code: 'MEMBER_MODEL_DENIED' });
   f.models.assertAvailable(f.users.bob);
   await assert.rejects(collect(f.llm.stream(f.request('session-alice', 'high'))), { code: 'MEMBER_MODEL_DENIED' });

@@ -128,6 +128,7 @@ test('actual native LLM and Agent drivers enforce quotas without cancelling in-f
   }
   await mount(ctx => ctx.get('llm').registerAdapter(['offline-member-proof'], new Adapter()));
   await mount((await load('dsh-tools')).default);
+  await mount(await load('dsh-tool-registry-native'));
   await mount((await load('dsh-system-prompt')).default, { includeHarnessIdentity: false, includeRuntimeContext: false });
   await mount((await load('dsh-agent-loop')).default, {});
   const ownerOf = sessionId => sessionId === 'limits-bob' ? f.users.bob : f.users.alice;

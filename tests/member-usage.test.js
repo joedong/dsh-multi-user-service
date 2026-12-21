@@ -99,13 +99,14 @@ test('real native logs backfill account usage including disabled users, exclude 
     session.append('assistant/attempt', { turn, step: 1, stream: [{ type: 'chunk', time: Date.now(), chunk: { type: 'usage', usage: { inputTokens: input, outputTokens: output } } }] });
     session.append('step/end', { turn, step: 1 }); session.append('turn/end', { turn, reason: { kind: 'completed' } });
   };
-  let a, b, child;
-  const sessionFiber = f.host.plugin(ctx => {
-    const store = ctx.get('sessions');
-    a = store.create('usage-a', { meta: { cwd: directory } }); b = store.create('usage-b', { meta: { cwd: directory } });
-    append(a, 1, 100, 5); append(b, 1, 10, 2);
-    child = store.fork(a, undefined, 'usage-child'); append(child, 2, 7, 3);
-  }); await sessionFiber.await(); t.after(() => sessionFiber.dispose());
+  const createdA = await f.createSession('usage-a', { cwd: directory });
+  const createdB = await f.createSession('usage-b', { cwd: directory });
+  let a = createdA.session, b = createdB.session, child;
+  append(a, 1, 100, 5); append(b, 1, 10, 2);
+  const createdChild = await f.forkSession(a, 'usage-child');
+  child = createdChild.session; append(child, 2, 7, 3);
+  const created = [createdA, createdB, createdChild];
+  t.after(() => Promise.all(created.map(handle => handle.release())));
   const owned = new Map([[users.alice, ['usage-a', 'usage-child']], [users.bob, ['usage-b']]]);
   const options = { core, coreStore, hostCapability: cap, query: f.host.get('sessionQuery'), ownership: { entriesOf: id => (owned.get(id) ?? []).map(sessionId => ({ sessionId })) }, lastUsage: stream => lastAssistantStreamChunk(stream, 'usage')?.usage };
   const usage = new NativeUsage(options);
@@ -123,12 +124,7 @@ test('real native logs backfill account usage including disabled users, exclude 
   append(b, 2, 20, 4);
   await cached.refresh(); assert.equal(reads, 4, 'a new live event invalidates only its session aggregate');
   board = await usage.refresh(); assert.equal(board.users.find(x => x.displayName === 'bob').totalTokens, 36);
-  for (const id of ['usage-a', 'usage-b', 'usage-child']) {
-    const observed = await options.query.observeSession(id, { projectionMode: 'none' });
-    const writer = await f.host.get('sessionPersistence').create(observed.header, { inheritedEventCount: observed.inheritedEventCount });
-    try { await writer.append(observed.events); await writer.flush(); } finally { await writer.close(); observed[Symbol.dispose](); }
-  }
-  await sessionFiber.dispose();
+  for (const handle of created) await handle.release();
   const cold = await options.query.observeSession('usage-a', { projectionMode: 'none' }); cold[Symbol.dispose]();
   assert.deepEqual(await new NativeUsage(options).refresh(), board, 'cold durable backfill matches live cuts');
   const persistence = f.host.get('sessionPersistence'), ids = ['usage-a', 'usage-b', 'usage-child'];

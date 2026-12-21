@@ -7,16 +7,24 @@ export function nativeMemberSessions({ ctx, ownership, runtime }) {
   const handles = new Map(), pending = new Set(), restores = [];
   let closing = false;
   if (['create', 'resume'].some(method => typeof registry[method] !== 'function')) throw new Error('Native Agent lifecycle handles are unavailable');
-  for (const method of ['create', 'resume']) {
+  const methods = ['create', 'resume', ...(typeof registry.createFromData === 'function' ? ['createFromData'] : [])];
+  for (const method of methods) {
     const original = registry[method], descriptor = Object.getOwnPropertyDescriptor(registry, method);
-    const wrapper = function(options) {
-      const userId = ownership.ownerOf?.(options?.resumeSessionId ?? options?.sessionId)
-        ?? ownership.bindingForCwd(options?.meta?.cwd)?.userId
-        ?? ownership.ownerOf?.(options?.parentAgent?.id);
-      if (closing && userId) return Promise.reject(new Error('Member Agent service is closing'));
+    const wrapper = function(...args) {
+      const options = method === 'createFromData' ? args[1] : args[0];
+      const data = method === 'createFromData' ? args[0] : undefined;
+      const userId = method === 'createFromData'
+        ? (ownership.ownerOf?.(data?.header?.id) ?? ownership.bindingForCwd(data?.header?.cwd)?.userId ?? ownership.ownerOf?.(options?.parentAgent?.id))
+        : (ownership.ownerOf?.(options?.resumeSessionId ?? options?.sessionId)
+          ?? ownership.bindingForCwd(options?.meta?.cwd)?.userId
+          ?? ownership.ownerOf?.(options?.parentAgent?.id));
       const entry = { userId };
       entry.promise = (async () => {
-        const handle = await original.call(this, options);
+        if (closing && userId) {
+          if (data) await Promise.resolve(data.close?.()).catch(() => {});
+          throw new Error('Member Agent service is closing');
+        }
+        const handle = await original.apply(this, args);
         const agent = handle.agent;
         if (ownership.isMemberCwd(agent.session?.header?.cwd)) {
           if (typeof handle.dispose !== 'function') throw new Error('Native Agent handle cannot be disposed');

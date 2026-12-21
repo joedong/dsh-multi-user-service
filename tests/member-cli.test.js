@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, realpath, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir, homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -14,7 +14,7 @@ import { memberExecutionFixture } from '../verification/member-execution-fixture
 const modules = process.env.DSH_LAN_CONTRACT_MODULES;
 const userId = 'usr_' + 'a'.repeat(32), otherId = 'usr_' + 'b'.repeat(32);
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-cli-test-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-cli-test-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const program = join(root, 'program.js');
   await writeFile(program, 'console.log(JSON.stringify({args:process.argv.slice(2),key:process.env.SYNTHETIC_CLI_KEY,home:process.env.HOME}));');
@@ -63,7 +63,7 @@ test('unsafe command roots, reserved environment variables and redirected state 
 test('CLI launchers preserve termination signals and do not resolve their interpreter through a command alias', async t => {
   const { root } = await fixture(t);
   const registry = new MemberCliRegistry({ root: join(root, 'signal-managed'), tools: [
-    { id: 'node', command: '/usr/bin/bash', args: ['-c', 'kill -TERM $$'] },
+    { id: 'node', command: '/bin/bash', args: ['-c', 'kill -TERM $$'] },
   ] });
   const cli = await registry.prepare(userId, accountAccess());
   const result = spawnSync(join(cli.bin, 'node'), [], { env: { ...process.env, PATH: cli.bin + ':/usr/bin:/bin' }, encoding: 'utf8', timeout: 5000 });
@@ -81,12 +81,12 @@ test('native member execution can use an authorized CLI while another account an
   const other = await registry.prepare(otherId, accountAccess({ cliTools: ['another-cli'] }));
   const boundary = await createMemberBoundary({ native });
   const binding = { userId, home, cwd, sharedDirectories: [], cli, protectedRoots: [join(root, 'managed')] };
-  const spec = boundary.prepare({ argv: ['/usr/bin/bash', '--noprofile', '--norc', '-c', 'set -e; research-cli "actual member"; if cat "$1" >/dev/null 2>&1; then exit 1; fi; if cat "$2" >/dev/null 2>&1; then exit 1; fi', 'probe', secret, join(other.bin, 'another-cli')], cwd, env: {} }, binding);
+  const spec = boundary.prepare({ argv: ['/bin/bash', '--noprofile', '--norc', '-c', 'set -e; research-cli "actual member"; if cat "$1" >/dev/null 2>&1; then exit 1; fi; if cat "$2" >/dev/null 2>&1; then exit 1; fi', 'probe', secret, join(other.bin, 'another-cli')], cwd, env: {} }, binding);
   const result = spawnSync(spec.argv[0], spec.argv.slice(1), { cwd, env: { ...process.env, ...spec.env }, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).home, home);
   assert.equal(JSON.parse(result.stdout).key, 'synthetic-key');
-  const revoked = boundary.prepare({ argv: ['/usr/bin/bash', '--noprofile', '--norc', '-c', 'command -v research-cli'], cwd, env: {} }, { ...binding, cli: undefined });
+  const revoked = boundary.prepare({ argv: ['/bin/bash', '--noprofile', '--norc', '-c', 'command -v research-cli'], cwd, env: {} }, { ...binding, cli: undefined });
   assert.notEqual(spawnSync(revoked.argv[0], revoked.argv.slice(1), { cwd, env: { ...process.env, ...revoked.env } }).status, 0);
 });
 

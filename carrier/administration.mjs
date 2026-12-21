@@ -2,7 +2,9 @@ import { constants } from 'node:fs';
 import { open, opendir, realpath, readdir, lstat, mkdir, rename, unlink, rmdir, link, readlink, symlink } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { reject } from '../core/errors.js';
+import { resolveHostPackage } from './host-package.mjs';
 import * as v from '../core/validation.js';
 import { readArchivedSessions, setMemberSessionArchived } from './workspaces.mjs';
 import { MemoryStore } from '../core/store.js';
@@ -17,6 +19,11 @@ const at = (handle, name = '') => `/proc/self/fd/${handle.fd}${name ? '/' + name
 const revision = stat => createHash('sha256').update([stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':')).digest('hex');
 const tokenKey = caller => createHash('sha256').update(`${caller.audience ?? 'legacy'}:${caller.token}`).digest('hex');
 const exists = async path => { try { return await lstat(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
+let sessionDataModules;
+const loadSessionDataModules = () => sessionDataModules ??= Promise.all([
+  import(pathToFileURL(resolveHostPackage('@deepseek-ai/dsh-session')).href),
+  import(pathToFileURL(resolveHostPackage('@deepseek-ai/dsh-session-data')).href),
+]).then(([session, data]) => ({ checkSessionLog: session.checkSessionLog, ArraySessionData: data.ArraySessionData }));
 function relativePath(value, root = true) {
   if (typeof value !== 'string' || value.length > 4096 || /[\\\u0000-\u001f\u007f]/.test(value) || (!root && value === '')) reject('INVALID_INPUT', 'Invalid relative file path.');
   if (value && value.split('/').some(part => !part || part === '.' || part === '..' || Buffer.byteLength(part) > 255 || part.startsWith(UPLOAD_PREFIX))) reject('INVALID_INPUT', 'Invalid relative file path.');
@@ -106,12 +113,16 @@ export async function renameNativeSession({ ctx, normalizeTitle, publish = async
   catch (error) { if (error.name === 'SessionAlreadyOwnedError') reject('ADMIN_SESSION_BUSY', 'The session is changing. Refresh and retry.', 409); throw error; }
   let seq;
   try {
-    const { events } = await writer.read(); seq = events.length;
+    const { events, eventState } = await writer.read(); seq = events.length;
     const event = { seq, time: Date.now(), type: 'session/title', data: { title, messageSeqs: [], source: { kind: 'user' } } };
     await writer.append([event]);
     await writer.flush();
-    if (cache) {
-      const prepared = sessions.prepare(request.sessionId, { meta: structuredClone(writer.header), inheritedEventCount: writer.inheritedEventCount, seed: structuredClone([...events, event]), eventState: 'detached' });
+    if (cache && ctx.get('sessionData')) {
+      const { checkSessionLog, ArraySessionData } = await loadSessionDataModules();
+      const header = structuredClone(writer.header);
+      const log = checkSessionLog(header.id, header, structuredClone([...events, event]), writer.inheritedEventCount, 'snapshot');
+      const data = new ArraySessionData(log, ctx.get('sessionData'));
+      const prepared = sessions.prepare(data, { mode: 'restore' });
       await cache.write(prepared);
     }
   } finally { await writer.close(); }

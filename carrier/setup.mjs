@@ -5,15 +5,30 @@ import * as v from '../core/validation.js';
 import { reject } from '../core/errors.js';
 import { homeRoot } from '../runtime/home-directories.mjs';
 import { memberAlias } from './auth.mjs';
+import { isAddressHost, isWildcardHost } from '../runtime/member-entry.mjs';
 
 /** First-run service configuration, independent of account and native DSH data. */
 export class ServerSetup {
-  constructor({ store, core, homes, origin, ownerOrigin, aliases = [], recommendedRoot = null, validateDirectories, modelVariants = () => 0, onConfigured = () => {}, now = Date.now }) {
-    Object.assign(this, { store, core, homes, origin, ownerOrigin, aliases, recommendedRoot, validateDirectories, modelVariants, onConfigured, now });
+  constructor({ store, core, homes, origin, ownerOrigin, aliases = [], fixedOrigin = false, recommendedRoot = null, validateDirectories, modelVariants = () => 0, onConfigured = () => {}, now = Date.now }) {
+    Object.assign(this, { store, core, homes, origin, ownerOrigin, aliases, fixedOrigin, recommendedRoot, validateDirectories, modelVariants, onConfigured, now });
   }
   validOrigin(value) {
     if (value === this.origin) return new URL(value);
     return memberAlias(value, this.origin, this.ownerOrigin);
+  }
+  /** Automatic detection follows the current network: an explicit operator
+   * override stays fixed, while an IP entry recorded by detection (including a
+   * legacy wildcard from an earlier bind) is refreshed to the current address.
+   * A hostname the administrator chose is never rewritten. */
+  refreshDetectedOrigin(state) {
+    if (this.fixedOrigin) return false;
+    let saved;
+    try { saved = new URL(state.memberOrigin); } catch { return false; }
+    if (!isAddressHost(saved.hostname) && !isWildcardHost(saved.hostname)) return false;
+    const next = new URL(this.origin).origin;
+    if (state.memberOrigin === next) return false;
+    state.memberOrigin = next;
+    return true;
   }
   async start(coreState) {
     const saved = await this.store.load();
@@ -21,12 +36,29 @@ export class ServerSetup {
     v.object(state, ['version', 'revision', 'required', 'memberOrigin', 'sharedDirectories', 'completedAt']);
     if (state.version !== 1) reject('SETUP_INVALID', 'Unsupported setup state.', 503);
     v.integer(state.revision, 'setup revision'); v.bool(state.required, 'setup required');
+    const refreshed = this.refreshDetectedOrigin(state);
     this.validOrigin(state.memberOrigin); v.sharedDirectories(state.sharedDirectories);
     if (state.completedAt !== null) v.integer(state.completedAt, 'setup completed');
     if (state.required !== (state.completedAt === null)) reject('SETUP_INVALID', 'Inconsistent setup state.', 503);
-    if (saved === null) await this.store.save(structuredClone(state));
+    if (saved === null || refreshed) await this.store.save(structuredClone(state));
     this.state = structuredClone(state);
     return this;
+  }
+  /** Record a newly detected LAN entry at runtime. An explicit operator
+   * override and an administrator-chosen hostname stay fixed; only an IP entry
+   * recorded by detection (including a legacy wildcard) moves with the network. */
+  async adoptOrigin(value) {
+    if (this.fixedOrigin) return false;
+    let next;
+    try { next = new URL(value); } catch { return false; }
+    const saved = new URL(this.state.memberOrigin);
+    if (!isAddressHost(saved.hostname) && !isWildcardHost(saved.hostname)) return false;
+    if (next.origin === saved.origin) return false;
+    try { memberAlias(next.origin, this.origin, this.ownerOrigin); } catch { return false; }
+    const next$state = { ...this.state, memberOrigin: next.origin };
+    await this.store.save(structuredClone(next$state));
+    this.state = next$state;
+    return true;
   }
   snapshot() {
     const base = new URL(this.state.memberOrigin);

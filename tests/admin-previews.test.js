@@ -115,9 +115,9 @@ test('installed native cold follow renders its real snapshot without creating an
   const f = await publicMemberAccessFixture({ modules: process.env.DSH_LAN_CONTRACT_MODULES, directory });
   let restore;
   t.after(async () => { restore?.(); await f.close(); await rm(directory, { recursive: true, force: true }); });
-  let session;
-  const fiber = f.host.plugin(ctx => { session = ctx.get('sessions').create('native-preview-cold', { meta: { cwd: directory } }); }); await fiber.await();
-  const writer = await f.host.get('sessionPersistence').create(session.header); await writer.append(session.snapshotEvents()); await writer.flush(); await writer.close(); await fiber.dispose();
+  const created = await f.createTransientSession('native-preview-cold', { cwd: directory });
+  const { session } = created;
+  const writer = await f.host.get('sessionPersistence').create(session.header); await writer.append(session.snapshotEvents()); await writer.flush(); await writer.close(); await created.release();
   const previews = { active: id => id === session.id, listeners: new Set() };
   restore = installPreviewHistory(f.host, previews);
   const abort = new AbortController();

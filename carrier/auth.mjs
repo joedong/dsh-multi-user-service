@@ -1,5 +1,6 @@
 import { randomBytes, createHash } from 'node:crypto';
 import { loginCookie, loginCookieName, readLoginCookie } from '../runtime/login-sessions.mjs';
+import { isWildcardHost } from '../runtime/member-entry.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -21,7 +22,7 @@ export function memberAlias(value, origin, ownerOrigin) {
   let alias;
   try { alias = new URL(value); } catch { reject('SEPARATE_ORIGIN_REQUIRED', 'Use an absolute member HTTP(S) origin.', 400); }
   const member = new URL(origin), owner = new URL(ownerOrigin);
-  if (alias.origin !== value || alias.protocol !== member.protocol || alias.hostname === owner.hostname || ['localhost', '127.0.0.1', '[::1]'].includes(alias.hostname)) reject('SEPARATE_ORIGIN_REQUIRED', 'Member aliases must be explicit network origins, separate from the owner.', 400);
+  if (alias.origin !== value || alias.protocol !== member.protocol || alias.hostname === owner.hostname || ['localhost', '127.0.0.1', '[::1]'].includes(alias.hostname) || isWildcardHost(alias.hostname)) reject('SEPARATE_ORIGIN_REQUIRED', 'Member aliases must be explicit network origins, separate from the owner.', 400);
   return alias;
 }
 

@@ -52,7 +52,7 @@ test('native PTC and PTY keep their original DSH policies independently of manag
   await assert.rejects(readFile(join(rw, 'ptc.txt')), { code: 'ENOENT' });
   assert.equal((await run(`const fs=await import('node:fs/promises');try{await fs.writeFile(${JSON.stringify(join(rw, 'ptc.txt'))},'bad');return false}catch{return true}`, 'read-only')).value, true);
   const subprocess = f.services.subprocess;
-  const handle = await subprocess.spawnTerminal({ argv: ['/usr/bin/bash', '-c', `cat ${quote(join(ro, 'input.txt'))}; printf PTY_WRITE > ${quote(join(rw, 'pty.txt'))}`], cwd: f.cwd, cols: 80, rows: 24, terminalType: 'xterm-256color', env: {}, graceMs: 1000, signal: AbortSignal.timeout(10000) });
+  const handle = await subprocess.spawnTerminal({ argv: ['/bin/bash', '-c', `cat ${quote(join(ro, 'input.txt'))}; printf PTY_WRITE > ${quote(join(rw, 'pty.txt'))}`], cwd: f.cwd, cols: 80, rows: 24, terminalType: 'xterm-256color', env: {}, graceMs: 1000, signal: AbortSignal.timeout(10000) });
   t.after(() => handle.terminate());
   let output = ''; const read = (async () => { for await (const chunk of handle.output) output += chunk; })();
   const result = await handle.done; await read;

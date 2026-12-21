@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -13,7 +13,7 @@ import { memberExecutionFixture } from '../verification/member-execution-fixture
 
 const uid = 'usr_' + 'e'.repeat(32);
 async function fixture(t) {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-execution-catalog-'));t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-execution-catalog-')));t.after(() => rm(root, { recursive: true, force: true }));
   for (const path of ['bin', 'tools/example-cli', 'plugins/synthetic']) await mkdir(join(root, path), { recursive: true });
   const command = join(root, 'bin/runner');
   await writeFile(command, `#!${process.execPath}\nconst fs=require('node:fs');const args=process.argv.slice(2);let denied=false;try{fs.readFileSync(args[args.indexOf('--query')+1]);}catch{denied=true;}console.log(JSON.stringify({status:'ok',args,denied,cwd:process.cwd(),home:process.env.HOME,tmp:process.env.TMPDIR,config:process.env.XDG_CONFIG_HOME,cache:process.env.XDG_CACHE_HOME,hostCredential:process.env.DSH_EXECUTION_HOST_CANARY??null}));\n`, { mode: 0o755 });

@@ -7,7 +7,7 @@
   "license": "MIT",
   "engines": {
     "node": ">=22",
-    "dsh": "0.2.1-rc.2"
+    "dsh": "0.3.0-rc.4"
   },
   "exports": {
     ".": "./index.js",
@@ -62,9 +62,9 @@
     "release:index": "node scripts/build-market-index.mjs"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/dsh-api-gateway": "0.2.1-rc.2",
-    "@deepseek-ai/schemastery": "3.18.5",
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/dsh-api-gateway": "0.3.0-rc.4",
+    "@deepseek-ai/schemastery": "3.20.1",
     "smol-toml": "1.9.1",
     "ws": "^8.21.3",
     "zod": "4.6.7"
@@ -83,15 +83,14 @@
       ]
     },
     "compatibility": {
-      "dsh": "0.2.1-rc.2",
+      "dsh": "0.3.0-rc.4",
       "node": ">=22",
       "profiles": [
         "web"
       ],
       "dshReleases": {
-        "0.2.1-rc.1": "unknown",
-        "0.2.1-rc.2": "compatible",
-        "0.2.1-rc.3": "unknown"
+        "0.3.0-rc.3": "unknown",
+        "0.3.0-rc.4": "compatible"
       }
     }
   },
