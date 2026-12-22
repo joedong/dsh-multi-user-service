@@ -204,6 +204,10 @@ export function installMemberBoundary(receiver, { boundary, bindingForPolicy, bi
 }
 
 export function memberHome(binding) {
+  // A binding that runs inside a shared directory carries its account home
+  // explicitly: the shared directory itself lives outside the member root, so
+  // the home cannot be recovered from the working directory any more.
+  if (typeof binding?.home === 'string' && binding.home !== '') return resolve(binding.home);
   const segment = '/' + binding.userId;
   const at = binding.cwd.indexOf(segment + '/');
   const home = at >= 0 ? binding.cwd.slice(0, at + segment.length) : binding.cwd.endsWith(segment) ? binding.cwd : undefined;

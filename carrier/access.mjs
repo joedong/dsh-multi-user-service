@@ -28,6 +28,8 @@ const PROJECT_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** Directory segment used when a member create names no project. */
 export const MEMBER_DEFAULT_PROJECT = 'workspace';
+/** The prefix a shared-directory link carries inside a member home. */
+export const SHARED_LINK_PREFIX = 'shared-';
 
 /**
  * Normalize one path for member confinement.
@@ -172,12 +174,20 @@ export function memberToolPaths(args, cwd, roots = [cwd]) {
  * member made inside the workspace cannot reach a Host file.
  * @returns a denial reason, or `undefined`.
  */
-export async function memberPathDenial(exec, cwd, { realpath, sharedDirectories = [] }) {
+export async function memberPathDenial(exec, cwd, { realpath, sharedDirectories = [], memberRoot = null }) {
   if (!['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'working_directory', 'bash', 'pwsh', 'subagent', 'subagent_fork'].includes(exec?.name)) return undefined;
   const shared = ['bash', 'pwsh', 'working_directory', 'subagent', 'subagent_fork'].includes(exec.name) ? [] : sharedDirectories;
-  const ranges = [{ path: cwd, mode: 'read-write' }, ...shared].sort((a, b) => b.path.length - a.path.length);
-  const paths = memberToolPaths(exec.arguments, cwd, ranges.map(row => row.path));
   const denied = 'Member file tools are limited to this conversation\'s workspace.';
+  // A conversation may run inside an administrator-granted shared directory.
+  // That directory keeps the access mode of its grant: a read-only grant must
+  // never become writable just because the member opened it as a project. A
+  // shared directory that is no longer granted is not the member's own
+  // directory either, so the access ends with the grant.
+  const granted = sharedDirectories.find(row => row?.path === cwd);
+  const own = memberRoot !== null && (cwd === memberRoot || cwd.startsWith(memberRoot + '/'));
+  if (!own && granted === undefined) return denied;
+  const ranges = [{ path: cwd, mode: granted === undefined ? 'read-write' : granted.mode === 'read-write' ? 'read-write' : 'read-only' }, ...shared].sort((a, b) => b.path.length - a.path.length);
+  const paths = memberToolPaths(exec.arguments, cwd, ranges.map(row => row.path));
   if (paths === null) return denied;
   let root;
   try { root = memberPath(await realpath(cwd)); } catch { return denied; }
@@ -197,6 +207,9 @@ export async function memberPathDenial(exec, cwd, { realpath, sharedDirectories 
     if (real === null || (real !== resolvedRoot && !real.startsWith(`${resolvedRoot}/`))) return denied;
     const realRange = ranges.find(row => real === row.path || real.startsWith(row.path + '/'));
     if (['write', 'edit'].includes(exec.name) && realRange?.mode !== 'read-write') return denied;
+    // A read-only shared directory never grants write access, whatever the
+    // conversation working directory says.
+    if (['write', 'edit'].includes(exec.name) && granted !== undefined && granted.mode !== 'read-write') return denied;
   }
   return undefined;
 }
@@ -260,17 +273,33 @@ export function memberToolAllow(schemas, grants = null) {
  * @param requested - the `cwd` the member asked for, if any.
  * @returns `{cwd, projectId}` or `null` when the request must be denied.
  */
-export function memberSessionCwd({ memberRoot, requested }) {
+export function memberSessionCwd({ memberRoot, requested, sharedLinks = [] }) {
   const root = memberPath(memberRoot);
   if (root === null || root.endsWith('/..')) return null;
   if (requested === undefined || requested === null || requested === '') return { cwd: posix.join(root, MEMBER_DEFAULT_PROJECT), projectId: MEMBER_DEFAULT_PROJECT };
   const candidate = memberPath(requested);
   if (candidate === null) return null;
   const relative = posix.relative(root, candidate);
-  if (relative.startsWith('/') || relative === '..' || relative.startsWith('../')) return null;
+  if (relative.startsWith('/') || relative === '..' || relative.startsWith('../')) {
+    // A shared directory is published as a link inside the member home, so it
+    // is reachable by that path only. The link itself must be one the
+    // administrator granted to this member; the link's target is never taken
+    // from the request.
+    const link = sharedLinks.find(row => row && row.link === candidate);
+    if (link === undefined) return null;
+    return { cwd: posix.join(root, posix.basename(candidate)), projectId: posix.basename(candidate), shared: link.target };
+  }
   if (relative === '') return { cwd: posix.join(root, MEMBER_DEFAULT_PROJECT), projectId: MEMBER_DEFAULT_PROJECT };
   const projectId = relative.split('/')[0];
   if (!PROJECT_SEGMENT.test(projectId) || projectId === '.' || projectId === '..') return null;
+  // A shared-directory link carries the shared prefix. It is only a project
+  // when the administrator granted that directory to this member; a name that
+  // merely looks like one is denied like any other unknown request.
+  if (projectId.startsWith(SHARED_LINK_PREFIX)) {
+    const link = sharedLinks.find(row => row && row.link === posix.join(root, projectId));
+    if (link === undefined) return null;
+    return { cwd: posix.join(root, projectId), projectId, shared: link.target };
+  }
   return { cwd: posix.join(root, projectId), projectId };
 }
 
@@ -349,18 +378,21 @@ export class MemberOwnership {
     const state = emptyState();
     for (const [sessionId, entry] of Object.entries(saved?.sessions ?? {})) {
       if (!SESSION_ID.test(sessionId) || !USER_ID.test(entry?.userId ?? '')) continue;
+      const account = memberPath(entry?.home);
       state.sessions[sessionId] = {
         userId: entry.userId,
         projectId: PROJECT_SEGMENT.test(entry?.projectId ?? '') ? entry.projectId : MEMBER_DEFAULT_PROJECT,
         cwd: memberPath(entry?.cwd),
         at: Number.isFinite(entry?.at) ? entry.at : 0,
+        ...(account === null ? {} : { home: account }),
       };
     }
     for (const [key, entry] of Object.entries(saved?.projects ?? {})) {
       if (!USER_ID.test(entry?.userId ?? '') || typeof entry?.projectId !== 'string') continue;
       const cwd = memberPath(entry?.cwd);
       if (cwd === null) continue;
-      state.projects[key] = { userId: entry.userId, projectId: entry.projectId, cwd, at: Number.isFinite(entry?.at) ? entry.at : 0 };
+      const account = memberPath(entry?.home);
+      state.projects[key] = { userId: entry.userId, projectId: entry.projectId, cwd, at: Number.isFinite(entry?.at) ? entry.at : 0, ...(account === null ? {} : { home: account }) };
     }
     return state;
   }
@@ -414,7 +446,7 @@ export class MemberOwnership {
       if (entry.cwd === null) continue;
       if ((candidate === entry.cwd || candidate.startsWith(entry.cwd.endsWith('/') ? entry.cwd : `${entry.cwd}/`)) && (!match || entry.cwd.length > match.cwd.length)) match = entry;
     }
-    return match ? { userId: match.userId, projectId: match.projectId, cwd: match.cwd } : undefined;
+    return match ? { userId: match.userId, projectId: match.projectId, cwd: match.cwd, ...(match.home ? { home: match.home } : {}) } : undefined;
   }
 
   /**
@@ -423,7 +455,7 @@ export class MemberOwnership {
    * locked down even though the response — and the session id — is not back yet.
    * @param entry - `{userId, projectId, cwd}`.
    */
-  reserve({ userId, projectId, cwd }) {
+  reserve({ userId, projectId, cwd, home }) {
     if (!USER_ID.test(userId ?? '')) return;
     const directory = memberPath(cwd);
     if (directory === null) return;
@@ -431,7 +463,8 @@ export class MemberOwnership {
     const key = `${userId}/${project}`, at = Date.now();
     const existing = this.#state.projects[key];
     if (existing?.cwd === directory) return;
-    this.#state.projects[key] = { userId, projectId: project, cwd: directory, at };
+    const account = memberPath(home);
+    this.#state.projects[key] = { userId, projectId: project, cwd: directory, at, ...(account === null ? {} : { home: account }) };
     const snapshot = clone(this.#state);
     this.#queue = this.#queue.then(() => this.#store.save(snapshot), () => this.#store.save(snapshot));
   }
@@ -441,14 +474,18 @@ export class MemberOwnership {
    * returned promise settles so a following `agent/created` already sees it.
    * @param entry - `{userId, sessionId, projectId, cwd}`.
    */
-  record({ userId, sessionId, projectId, cwd }) {
+  record({ userId, sessionId, projectId, cwd, home }) {
     if (!USER_ID.test(userId ?? '')) return Promise.reject(new TypeError('Member ownership requires a user id'));
     if (!SESSION_ID.test(sessionId ?? '')) return Promise.reject(new TypeError('Member ownership requires a session id'));
     const project = PROJECT_SEGMENT.test(projectId ?? '') ? projectId : MEMBER_DEFAULT_PROJECT;
     const directory = memberPath(cwd);
     const at = Date.now();
-    this.#state.sessions[sessionId] = { userId, projectId: project, cwd: directory, at };
-    if (directory !== null) this.#state.projects[`${userId}/${project}`] = { userId, projectId: project, cwd: directory, at };
+    // A session that runs inside a shared directory keeps its account home:
+    // the shared directory lives outside the member root, so the home cannot be
+    // recovered from the working directory.
+    const account = memberPath(home);
+    this.#state.sessions[sessionId] = { userId, projectId: project, cwd: directory, at, ...(account === null ? {} : { home: account }) };
+    if (directory !== null) this.#state.projects[`${userId}/${project}`] = { userId, projectId: project, cwd: directory, at, ...(account === null ? {} : { home: account }) };
     const snapshot = clone(this.#state);
     this.#queue = this.#queue.then(() => this.#store.save(snapshot), () => this.#store.save(snapshot));
     return this.#queue;

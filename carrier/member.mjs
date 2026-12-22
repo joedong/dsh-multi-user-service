@@ -10,6 +10,7 @@ import { mountAdministratorEntry } from './administrator-entry.mjs';
 import { assertServicePluginChange, servicePluginInventory } from './plugin-management.mjs';
 import { memberBootRows, memberClientGraph, isBootRow, renderMemberIndexInjections } from './member-boot.mjs';
 import { memberPath, memberSessionCwd, memberSettingsChangeAllowed } from './access.mjs';
+import { sharedLinkName } from '../runtime/shared-links.mjs';
 import { createMemberWorkspace, listMemberDirectory, listMemberWorkspaces, nextSessionDirectory, readArchivedSessions, renameMemberWorkspace, setMemberSessionArchived } from './workspaces.mjs';
 
 const AUTH_BYTES = 32 * 1024, FACADE_BYTES = 192 * 1024, REQUEST_BYTES = 1024 * 1024, RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -177,8 +178,22 @@ export async function createMemberCarrier(ctx, { auth, frontendDist, memberOrigi
     home: await memberHome(current),
     userId: current.user.id,
     sessions: typeof ownership?.entriesOf === 'function' ? ownership.entriesOf(current.user.id) : [],
+    sharedDirectories: typeof capabilities?.directories === 'function' ? capabilities.directories(current.user.id) : [],
   });
   const notifyWorkspaces = (userId, frame) => { for (const listener of workspaceListeners.get(userId) ?? []) { try { listener(frame); } catch { /* one dropped listener must not stop the rest */ } } };
+  // The shared-directory links a member may open as a project. Only the
+  // administrator's current grants produce links, so a revoked grant is gone
+  // from this list and its session cwd can no longer be requested.
+  const memberSharedLinks = async current => {
+    const home = await memberHome(current);
+    const granted = typeof capabilities?.directories === 'function' ? capabilities.directories(current.user.id) : [];
+    const rows = [];
+    for (const row of granted) {
+      if (typeof row?.path !== 'string' || row.path === '') continue;
+      rows.push({ link: posix.join(home, sharedLinkName(row.path)), target: row.path, mode: row.mode });
+    }
+    return rows;
+  };
   const disposeAdminArchive = ctx.on?.('lan-workspace/archives-changed', (userId, archivedSessionIds) => notifyWorkspaces(userId, { type: 'archived', archivedSessionIds }));
   async function announceWorkspace(userId, projectId) {
     if (!workspaceListeners.has(userId)) return;
@@ -248,7 +263,7 @@ export async function createMemberCarrier(ctx, { auth, frontendDist, memberOrigi
     let sessionId;
     try { sessionId = JSON.parse(await response.text())?.result?.value?.sessionId; } catch { sessionId = undefined; }
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return;
-    await recordOwnership({ userId: current.user.id, sessionId, projectId: decided.projectId, cwd });
+    await recordOwnership({ userId: current.user.id, sessionId, projectId: decided.projectId, cwd, home: await memberHome(current) });
     invalidate(peer?.principal);
   }
   const invalidate = principal => { try { ctx.remoteAccess.invalidate(principal); } catch { /* Invalidation is advisory. */ } };
@@ -275,7 +290,7 @@ export async function createMemberCarrier(ctx, { auth, frontendDist, memberOrigi
         if (!pending) return;
         pendingCwds.delete(cwd);
         // `record` updates the in-memory map synchronously; persistence follows.
-        void recordOwnership({ userId: pending.userId, sessionId: session.id, projectId: pending.projectId, cwd });
+        void recordOwnership({ userId: pending.userId, sessionId: session.id, projectId: pending.projectId, cwd, home: pending.home });
         invalidate();
       }, { global: true })
     : undefined;
@@ -491,7 +506,7 @@ async function dispatchApi(request, url, endpoint, current, peer) {
           const owner = typeof ownership?.ownerOf === 'function' ? ownership.ownerOf(adopted) : undefined;
           if (owner !== current.user.id) bad('MEMBER_CREATE_DENIED', 'Member session adoption is limited to the member own sessions', 403);
         }
-        const decided = memberSessionCwd({ memberRoot: await memberHome(current), requested });
+        const decided = memberSessionCwd({ memberRoot: await memberHome(current), requested, sharedLinks: await memberSharedLinks(current) });
         if (decided === null) bad('MEMBER_CWD_DENIED', 'Member session directory is outside the member home', 403);
         // A brand-new conversation gets its own directory under the project, so
         // two conversations never see each other's files. Adoption of an
@@ -502,9 +517,16 @@ async function dispatchApi(request, url, endpoint, current, peer) {
             ? ownership.entriesOf(current.user.id).find(entry => entry.sessionId === adopted)
             : undefined;
           if (own?.cwd) cwd = own.cwd;
-        } else {
+        } else if (decided.shared === undefined) {
           // A folder that cannot be made leaves the conversation in its project.
           cwd = await nextSessionDirectory({ projectPath: decided.cwd }).catch(() => null) ?? decided.cwd;
+        } else {
+          // A shared directory is shared: the conversation runs in the shared
+          // directory itself and never creates a private session folder there.
+          // The session runs at the real directory: the ownership map and the
+          // execution boundary both match on canonical paths, so a link path
+          // would fall outside the member account and be denied.
+          cwd = decided.shared ?? decided.cwd;
         }
         // `workspaceId` and `cwd` are exclusive: a member workspace is a member
         // directory, so the carrier forces the directory and drops the id the
@@ -513,7 +535,7 @@ async function dispatchApi(request, url, endpoint, current, peer) {
         const agentPreset = await capabilities?.chooseAgentPreset?.(current.user.id, rest.agentPreset);
         args[field] = { ...rest, cwd, ...(agentPreset === undefined ? {} : { agentPreset }) };
         payload = Buffer.from(JSON.stringify(envelope), 'utf8');
-        pending = { userId: current.user.id, projectId: decided.projectId, cwd };
+        pending = { userId: current.user.id, projectId: decided.projectId, cwd, home: await memberHome(current) };
         // The gateway may build the Agent for this create before the response
         // arrives, so the claimed directory is known to the ownership map first.
         try { ownership?.reserve?.(pending); } catch { /* Unclaimed directories stay denied. */ }

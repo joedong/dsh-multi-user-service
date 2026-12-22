@@ -100,7 +100,7 @@ export class MemberSessions {
       reject('ADMINISTRATOR_REQUIRED', 'An administrator account is required.', 403);
     }
     const caller = { token: result.token, csrf: result.csrf, ...(this.persistent ? { audience: 'member' } : {}) };
-    try { this.authorizeUser(result.user); await this.onLogin(caller); }
+    try { this.authorizeUser(result.user); await this.onLogin(caller, result.user); }
     catch (error) { try { await this.core.execute({ action: 'logout' }, caller); } catch {} throw error; }
     const now = this.now();
     for (const [key, session] of this.sessions) if (session.expiresAt <= now) await this.remove(key, session);

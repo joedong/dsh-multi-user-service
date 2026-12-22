@@ -9,6 +9,7 @@ import { Branding } from './carrier/branding.mjs';
 import { Administration, renameNativeSession } from './carrier/administration.mjs';
 import { memberEntry, memberEntries } from './runtime/member-entry.mjs';
 import { localAddresses } from './runtime/local-addresses.mjs';
+import { listSharedLinks, removeSharedLinks, sharedLinkPath, syncSharedLink } from './runtime/shared-links.mjs';
 import { requiresModelCatalog } from './runtime/model-catalog.mjs';
 import { AdministratorPreviews, installPreviewHistory, installPreviewFileScopes } from './carrier/admin-previews.mjs';
 import { installAdministratorDesktop } from './carrier/desktop.mjs';
@@ -111,6 +112,24 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     cleanup.push(() => administration.close());
     const synchronizeHomes = async () => homes.synchronize(await coreStore.load());
     await synchronizeHomes();
+    // An administrator-granted shared directory reaches the member as a link
+    // inside its own home. The link set follows the current grant: a revoked
+    // grant loses its link, and a grant whose source directory disappeared
+    // loses it too, so the member never sees a project it may not open.
+    const synchronizeSharedLinks = async userId => {
+      const user = userId ? (await coreStore.load())?.users?.find(row => row.id === userId) : null;
+      const rows = user ? capabilities.directories(user.id) : [];
+      const home = user ? await homes.own(user.id) : null;
+      if (!home?.path) return [];
+      const granted = rows.filter(row => typeof row?.path === 'string' && row.path !== '');
+      const kept = [];
+      for (const row of granted) {
+        await syncSharedLink({ home: home.path, path: row.path });
+        kept.push(sharedLinkPath(home.path, row.path));
+      }
+      await removeSharedLinks(home.path, { keep: kept });
+      return granted;
+    };
     ownership = await new MemberOwnership({ store: await open(prefix + '_ownership') }).start();
     cleanup.push(() => ownership.close());
     projects = nativeMemberSessions({ ctx, ownership, runtime });
@@ -159,6 +178,9 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
       const binding = ownership.bindingForCwd(policy.workspaceRoot);
       if (!binding || binding.userId !== userId) reject('MEMBER_EXECUTION_DENIED', 'Member execution requires its private workspace.', 403);
       capabilities.policy(userId);
+      // A session may run inside an administrator-granted shared directory.
+      // That directory is outside the member root, so the account home comes
+      // from the ownership record instead of the working directory.
       const home = memberHome(binding);
       return { ...binding, home, sharedDirectories: capabilities.directories(userId), protectedRoots: [...protectedRoots, ...ownership.privateRoots().filter(root => root !== home)] };
     };
@@ -271,7 +293,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
         entries: detectedEntries().map(origin => ({ origin, url: origin + '/lan/' })),
       };
     };
-    auth = new MemberSessions({ core, origin: memberOrigin, ownerOrigin, aliases: [...new Set([...(config.memberAliases ?? []), setup.state.memberOrigin])].filter(origin => origin !== memberOrigin), onLogin: synchronizeHomes, authorizeUser: user => setup.authorizeUser(user) });
+    auth = new MemberSessions({ core, origin: memberOrigin, ownerOrigin, aliases: [...new Set([...(config.memberAliases ?? []), setup.state.memberOrigin])].filter(origin => origin !== memberOrigin), onLogin: async (caller, user) => { await synchronizeHomes(); await synchronizeSharedLinks(user?.id); }, authorizeUser: user => setup.authorizeUser(user) });
     auth.setDetectedAliases(detectedEntries().filter(origin => origin !== memberOrigin));
     cleanup.push(() => auth.close());
     cleanup.push(ctx.remoteAccess.registerPolicy('lan-member', memberAccessPolicy(ownership, (userId, action) => { capabilities.assertEndpoint(userId, action); return true; }, principal => previews.bindings(principal))));
@@ -385,7 +407,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
           scope.tools.restrict(policy.toolMode === 'whitelist' ? { allow } : { deny: names.filter(name => !allow.includes(name)) }),
           scope.tools.guard(exec => capabilities.toolDenial(exec, modeOf(exec?.agent?.session ?? agent.session))),
           scope.on('tools/pre-execute', async (exec, next) => {
-            const reason = await memberPathDenial(exec, cwd, { realpath, sharedDirectories: capabilities.directories(binding.userId) });
+            const reason = await memberPathDenial(exec, cwd, { realpath, sharedDirectories: capabilities.directories(binding.userId), memberRoot: binding.home });
             return reason === undefined ? models.forTool(agent, next) : { kind: 'deny', reason };
           }),
         ];
@@ -461,6 +483,9 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
         const affected = new Set(result.updatedUserIds);
         await Promise.all([...affected].map(userId => ctx.get('workspaceBrowser')?.closeUser(userId)));
         await Promise.all(projects.state.projects.filter(entry => affected.has(entry.userId)).map(entry => projects.stop(entry.projectId)));
+        // The shared-directory grants may have changed: the member's links
+        // follow them, so a revoked grant loses its link right away.
+        await Promise.all([...affected].map(userId => synchronizeSharedLinks(userId)));
         ctx.remoteAccess.invalidate();
         ctx.get('permissionPresets')?.emitCatalogChanged();
       }
@@ -475,6 +500,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
         if (args.action !== 'admin.updateUser' || args.disabled === true || result.roleChanged === true) await auth.revokeUser(userId);
         const affected = projects.state.projects.filter(entry => entry.userId === userId);
         await Promise.all(affected.map(entry => projects.stop(entry.projectId)));
+        if (args.action === 'admin.updateUser' || args.action === 'admin.deleteUser' || args.action === 'admin.archiveUser') await synchronizeSharedLinks(userId);
         ctx.remoteAccess.invalidate();
         ctx.get('permissionPresets')?.emitCatalogChanged();
       }

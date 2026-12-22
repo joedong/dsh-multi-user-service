@@ -15,6 +15,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, writeFile, open, rename, unlink } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { memberPath } from './access.mjs';
+import { sharedProjectId } from '../runtime/shared-links.mjs';
 
 /** Metadata file holding the member's own titles; lives inside its own home. */
 const META = '.lan-workspaces.json';
@@ -107,7 +108,7 @@ async function projectDirectories(home) {
  * @param userId - the member's stable id, used for workspace identity.
  * @param sessions - `{sessionId, projectId}` pairs the ownership map records.
  */
-export async function listMemberWorkspaces({ home, userId, sessions = [] }) {
+export async function listMemberWorkspaces({ home, userId, sessions = [], sharedDirectories = [] }) {
   const root = memberPath(home);
   if (root === null) return [];
   const meta = await readMeta(root);
@@ -124,6 +125,25 @@ export async function listMemberWorkspaces({ home, userId, sessions = [] }) {
       sessionIds: recorded,
       createdAt: typeof entry?.createdAt === 'string' ? entry.createdAt : STAMP,
       updatedAt: typeof entry?.updatedAt === 'string' ? entry.updatedAt : STAMP,
+    });
+  }
+  // An administrator-granted shared directory is published as a link inside
+  // the member home, so it appears beside the member's own projects. Its title
+  // is the directory name the administrator chose, and its access mode is the
+  // grant itself: the link grants nothing the grant does not already allow.
+  for (const row of sharedDirectories ?? []) {
+    if (typeof row?.path !== 'string' || row.path === '') continue;
+    const projectId = sharedProjectId(row.path);
+    const recorded = sessions.filter(session => session?.projectId === projectId).map(session => session.sessionId).filter(id => typeof id === 'string');
+    items.push({
+      workspaceId: idOf(userId, projectId),
+      path: posix.join(root, projectId),
+      title: posix.basename(row.path),
+      shared: row.path,
+      mode: row.mode === 'read-write' ? 'read-write' : 'read-only',
+      sessionIds: recorded,
+      createdAt: STAMP,
+      updatedAt: STAMP,
     });
   }
   return items;
