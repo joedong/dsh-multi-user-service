@@ -24,3 +24,16 @@ test('a single project is still picked without showing the menu', () => {
   assert.ok(source.includes('items.length===1&&!window.__DSH_LAN_ADMIN_PREVIEW__)'));
   assert.ok(source.includes('press(items[0])'));
 });
+
+test('the picker survives a selected project whose name ends with the word workspace', () => {
+  const source = script();
+  // The trigger keeps its accessible name once a project is selected, so the
+  // picker is found by that name and never matches the chip rule.
+  assert.ok(source.includes("label==='选择工作区'||label==='Choose workspace'"), 'the picker is found by its accessible name');
+  assert.ok(source.includes('const isWorkspacePicker='), 'the chip rule exempts the picker by name');
+  // The chip rule still hides the other workspace-named chips.
+  assert.ok(source.includes("!/的操作/.test(label)"));
+  // The picker is identified by the absence of a selection, which is what the
+  // chip rule was written for in the first place.
+  assert.ok(source.includes('const asking=pickerUnselected()'));
+});
