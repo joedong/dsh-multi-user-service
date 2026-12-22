@@ -30,6 +30,32 @@ const TITLE_MAX = 120;
 const STAMP = new Date(0).toISOString();
 const archiveWrites = new Map();
 
+/** Standard home-directory children that are never member projects.
+ *
+ * A member home doubles as the sandbox HOME for member processes, so a
+ * toolchain that follows the platform conventions (macOS `~/Library`,
+ * `~/Applications`, or a Unix `~/Users/<name>` tree) creates directories next
+ * to the member's real project folders. Those look exactly like project
+ * segments to the name rule above, so they would be published as Workspaces
+ * and then fail to open: the cache content points back at the host's own
+ * toolchain, which the member boundary refuses to read. Only real project
+ * directories may become Workspaces. */
+const RESERVED_HOME_CHILDREN = new Set([
+  // macOS
+  'Library', 'Applications', 'Desktop', 'Documents', 'Downloads', 'Movies',
+  'Music', 'Pictures', 'Public', 'Sites', 'Preferences',
+  // Unix / XDG
+  'Users', 'bin', 'etc', 'var', 'tmp', 'opt', 'srv', 'mnt', 'media', 'boot',
+  '.ssh', '.config', '.cache', '.local', '.npm', '.yarn', '.pnpm-store',
+  '.nvm', '.bun', '.deno', '.rustup', '.cargo', '.gem', '.rbenv', '.pyenv',
+  '.conda', '.venv', '.virtualenvs', '.docker', '.kube', '.aws', '.azure',
+  '.gnupg', '.password-store', '.Trash', '.Spotlight-V100', '.fseventsd',
+]);
+/** A reserved child is never a project, even when a member renamed one. */
+export function isReservedHomeChild(name) {
+  return typeof name === 'string' && (RESERVED_HOME_CHILDREN.has(name) || name.startsWith('.'));
+}
+
 /** Members and administrators update the same archive set without losing a
  * concurrent account-side change. The native Session and files are retained. */
 export function setMemberSessionArchived({ home, sessionId, archived }) {
@@ -69,6 +95,7 @@ async function projectDirectories(home) {
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     if (!SEGMENT.test(entry.name)) continue;
+    if (isReservedHomeChild(entry.name)) continue;
     names.push(entry.name);
   }
   return names.sort();

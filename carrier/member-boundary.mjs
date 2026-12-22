@@ -91,13 +91,21 @@ export async function createMemberBoundary({ runtimePaths = [], native, platform
     const temp = join(home, '.tmp');
     try { mkdirSync(temp, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
     if (!lstatSync(temp).isDirectory() || lstatSync(temp).isSymbolicLink() || canonical(temp) !== temp) failure('MEMBER_BOUNDARY_DENIED', 'The private temporary directory is unsafe.');
+    // The sandbox HOME is the member's default project directory, not the
+    // account root. A toolchain that follows the platform home conventions
+    // (`~/Library`, `~/Users/<name>`) would otherwise create those directories
+    // next to the member's real project folders, and the workspace projection
+    // would publish them as workspaces that cannot be opened.
+    const sandboxHome = join(home, 'workspace');
+    try { mkdirSync(sandboxHome, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+    if (!lstatSync(sandboxHome).isDirectory() || lstatSync(sandboxHome).isSymbolicLink() || canonical(sandboxHome) !== sandboxHome) failure('MEMBER_BOUNDARY_DENIED', 'The private sandbox home is unsafe.');
     const cli = (binding.cli?.readOnlyPaths ?? []).map(canonical);
     const managedCli = binding.cli?.bin ? canonical(dirname(binding.cli.bin)) : undefined;
     if (cli.some(root => (binding.protectedRoots ?? []).some(protectedRoot => (inside(root, protectedRoot) || inside(protectedRoot, root))
       && !(managedCli && inside(managedCli, root))))) failure('MEMBER_BOUNDARY_DENIED', 'CLI runtimes cannot expose server state or another account directory.');
     if (cli.some(root => inside(home, root) || inside(root, home))) failure('MEMBER_BOUNDARY_DENIED', 'CLI programs must remain outside writable member directories.');
     if (cli.some(root => shared.some(row => row.mode === 'read-write' && (inside(root, row.path) || inside(row.path, root))))) failure('MEMBER_BOUNDARY_DENIED', 'CLI programs must remain outside writable shared directories.');
-    return { home, temp, shared, cli };
+    return { home, temp, shared, cli, sandboxHome };
   };
   /** Build the Seatbelt SBPL profile for one member launch: default-allow,
    * then deny all reads and writes outside the authorized grants. The allow
@@ -153,9 +161,9 @@ export async function createMemberBoundary({ runtimePaths = [], native, platform
     for (const [key, value] of Object.entries(spec.env ?? {})) {
       if (PUBLIC_ENV.test(key) || key === 'NODE_OPTIONS' && /^--max-old-space-size=\d+$/.test(value ?? '')) env[key] = value;
     }
-    Object.assign(env, { HOME: roots.home, DSH_HOME: join(roots.home, '.dsh'), TMPDIR: roots.temp, TMP: roots.temp, TEMP: roots.temp, PWD: cwd,
-      XDG_CONFIG_HOME: join(roots.home, '.config'), XDG_CACHE_HOME: join(roots.home, '.cache'), XDG_DATA_HOME: join(roots.home, '.local/share'), XDG_STATE_HOME: join(roots.home, '.local/state'),
-      PATH: [binding.cli?.bin, join(roots.home, '.local/bin'), dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(':') });
+    Object.assign(env, { HOME: roots.sandboxHome, DSH_HOME: join(roots.home, '.dsh'), TMPDIR: roots.temp, TMP: roots.temp, TEMP: roots.temp, PWD: cwd,
+      XDG_CONFIG_HOME: join(roots.sandboxHome, '.config'), XDG_CACHE_HOME: join(roots.sandboxHome, '.cache'), XDG_DATA_HOME: join(roots.sandboxHome, '.local/share'), XDG_STATE_HOME: join(roots.sandboxHome, '.local/state'),
+      PATH: [binding.cli?.bin, join(roots.sandboxHome, '.local/bin'), dirname(process.execPath), '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(':') });
     return { ...spec, cwd, argv: reuse ? spec.argv : confine(spec.argv, binding).argv, env, ...(terminal ? { shellActivity: false } : {}) };
   };
   return { assertAvailable, confine, prepare, snapshot: () => ({ enforced: true, available, backend, sharedHostToolsBlocked: true }) };

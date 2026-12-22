@@ -74,7 +74,21 @@ test('macOS Seatbelt boundary keeps symlink and hard-link escapes closed and str
   const spec = boundary.prepare({ argv: [process.execPath, '-e', program], cwd: f.cwd, env: {} }, f.binding);
   const result = spawnSync(spec.argv[0], spec.argv.slice(1), { cwd: f.cwd, env: { ...process.env, ...spec.env }, encoding: 'utf8', timeout: 15000 });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), { symlink: false, hardlink: false, secret: false, home: f.home });
+  assert.deepEqual(JSON.parse(result.stdout), { symlink: false, hardlink: false, secret: false, home: join(f.home, 'workspace') });
+});
+
+test('the sandbox HOME is the member project directory, so toolchains cannot pollute the account root', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-sandbox-home-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const home = join(root, userId), cwd = join(home, 'workspace');
+  await mkdir(home, { mode: 0o700 }); await mkdir(cwd, { mode: 0o700 });
+  const boundary = await createMemberBoundary({ platform: 'darwin' });
+  const binding = { userId, home, cwd, sharedDirectories: [] };
+  const spec = boundary.prepare({ argv: [process.execPath, '-e', 'console.log(JSON.stringify({home:process.env.HOME,tmp:process.env.TMPDIR,cache:process.env.XDG_CACHE_HOME}))'], cwd, env: {} }, binding);
+  assert.equal(spec.env.HOME, cwd, 'HOME must be the member project directory, not the account root');
+  assert.equal(spec.env.TMPDIR, join(home, '.tmp'));
+  assert.equal(spec.env.XDG_CACHE_HOME, join(cwd, '.cache'));
+  assert.equal(spec.env.DSH_HOME, join(home, '.dsh'), 'DSH_HOME stays at the account root');
 });
 
 test('missing, partial and unsupported native enforcement fail closed before any spawn', async () => {

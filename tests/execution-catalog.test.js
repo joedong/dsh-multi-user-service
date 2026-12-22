@@ -133,9 +133,9 @@ test('registered native DSH execution tool uses native sandbox, subprocess and o
   const result = await native.run('execution_tools', { action: 'run', id: f.tool.id, operation: 'route', query: outside });
   assert.equal(result.isError, false, JSON.stringify(result));assert.equal(result.value.exitCode, 0);
   assert.equal(result.value.result.denied, true);assert.equal(result.value.result.cwd, native.cwd);
-  assert.equal(result.value.result.home, native.home);
+  assert.equal(result.value.result.home, native.cwd, 'the sandbox HOME is the member project directory');
   assert.equal(result.value.result.tmp, join(native.home, '.tmp'));
-  assert.equal(result.value.result.config, join(native.home, '.config'));
-  assert.equal(result.value.result.cache, join(native.home, '.cache'));
+  assert.equal(result.value.result.config, join(native.cwd, '.config'));
+  assert.equal(result.value.result.cache, join(native.cwd, '.cache'));
   assert.equal(result.value.result.hostCredential, null);
 });
