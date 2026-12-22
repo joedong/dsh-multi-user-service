@@ -31,7 +31,7 @@ relay= hostpid= watchpid=
 cleanup() { trap - EXIT TERM INT; for pid in "$watchpid" "$relay" "$hostpid"; do [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true; done; wait 2>/dev/null || true; }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
-node "$root/ops/relay.mjs" "$lan" "$port" &
+node "$root/ops/relay.mjs" "$port" &
 relay=$!
 dsh --profile lan --patch "$state/member-origin.yml" --no-open --host 127.0.0.1 --port "$port" "$@" &
 hostpid=$!

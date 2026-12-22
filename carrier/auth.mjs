@@ -36,6 +36,10 @@ export class MemberSessions {
     if (member.origin !== origin || owner.origin !== ownerOrigin || !['http:', 'https:'].includes(member.protocol) || member.hostname === owner.hostname) throw new MemberAuthError('SEPARATE_ORIGIN_REQUIRED', 'Member access requires a distinct hostname from the owner UI', 400);
     this.core = core; this.origin = member.origin; this.ownerOrigin = owner.origin; this.authority = member.host;
     this.origins = new Map([[member.host, member.origin]]);
+    // Operator-configured aliases never expire; auto-detected ones follow the
+    // host's current addresses and are replaced as the network changes.
+    this.explicit = new Set();
+    this.detected = new Map();
     this.addAliases(aliases);
     this.secure = member.protocol === 'https:'; this.cookieName = this.secure ? '__Secure-dsh_lan_member' : 'dsh_lan_member';
     this.persistent = typeof core.restoreLogin === 'function';
@@ -46,7 +50,22 @@ export class MemberSessions {
   }
   addAliases(values) {
     const aliases = values.map(value => memberAlias(value, this.origin, this.ownerOrigin));
-    for (const alias of aliases) this.origins.set(alias.host, alias.origin);
+    for (const alias of aliases) { this.origins.set(alias.host, alias.origin); this.explicit.add(alias.host); }
+  }
+  /** Replace the auto-detected member entries with the host's current
+   * addresses. Explicit operator aliases are kept; a detected address that
+   * disappeared (DHCP change, VPN drop) loses its host authority again. */
+  setDetectedAliases(values) {
+    const next = new Map();
+    for (const value of values ?? []) {
+      let alias;
+      try { alias = memberAlias(value, this.origin, this.ownerOrigin); } catch { continue; }
+      next.set(alias.host, alias.origin);
+    }
+    for (const [host] of this.detected) if (!next.has(host) && !this.explicit.has(host)) this.origins.delete(host);
+    for (const [host, origin] of next) if (!this.explicit.has(host)) this.origins.set(host, origin);
+    this.detected = next;
+    return [...next.keys()];
   }
   trust(headers, { mutation = false, websocket = false } = {}) {
     if (this.closed) reject('MEMBER_SERVICE_CLOSED', 'Member access is unavailable', 503);

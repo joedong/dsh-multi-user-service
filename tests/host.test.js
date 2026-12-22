@@ -130,6 +130,21 @@ test('Host plugin registers only its owner fetch route and a status-only tool, a
   await assert.rejects(f.tool.execute({}));
 });
 
+test('owner status publishes every local address so the entry dialog can list them', async () => {
+  const f = fixture();
+  await createHostIntegration(f.ctx, { mountMembers: async () => ({
+    memberOrigin: 'http://192.168.228.60:59844', projects: { capabilities: () => ({}) },
+    localAddresses: () => ({ port: 59844, protocol: 'http', current: 'http://192.168.228.60:59844',
+      addresses: [{ interface: 'en0', address: '192.168.228.60', scope: 'private', current: true }],
+      entries: [{ origin: 'http://192.168.228.60:59844', url: 'http://192.168.228.60:59844/lan/' }] }),
+    close: async () => {} }) });
+  const result = await f.tool.execute({});
+  assert.equal(result.localAddresses.port, 59844);
+  assert.deepEqual(result.localAddresses.entries.map(row => row.url), ['http://192.168.228.60:59844/lan/']);
+  assert.equal(result.localAddresses.addresses[0].current, true);
+  await f.cleanup();
+});
+
 test('owner facade publishes branding and delegates administrator appearance and content operations', async () => {
   const f = fixture(); let branding; const contentCalls = [];
   await createHostIntegration(f.ctx, { mountMembers: async (_ctx, { core }) => {

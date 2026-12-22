@@ -373,6 +373,30 @@ test('configured host entry leads to the one service account login without resto
   assert.equal(ownerNodes(entry, node => node.type === 'input' && node.props?.type === 'password').length, 0);
   assert.equal(env.requests.some(row => ['auth.restore', 'login', 'bootstrap', 'snapshot'].includes(row.fields.action)), false);
 });
+
+test('the service entry lists every local address with the port the service answers on', async () => {
+  const env = ownerHarness(async ({ fields }) => {
+    if (fields.action === 'status') return ownerSuccess({ initialized: true, memberUrl: 'http://192.168.228.60:3080/lan/', localAddresses: {
+      port: 3080, protocol: 'http', current: 'http://192.168.228.60:3080',
+      addresses: [
+        { interface: 'en0', address: '192.168.228.60', scope: 'private', internal: false, tunnel: false, current: true },
+        { interface: 'utun5', address: '10.207.0.2', scope: 'private', internal: false, tunnel: true, current: false },
+      ],
+      entries: [{ origin: 'http://192.168.228.60:3080', url: 'http://192.168.228.60:3080/lan/' }],
+    } });
+    throw new Error('Host entry must not sign in or load member data');
+  });
+  env.layout.selectPanel('lan-workspace-window');
+  let tree = env.render(); await ownerTick(); tree = env.render(); await ownerTick(); tree = env.render();
+  const entry = ownerNodes(tree, node => node.props?.['data-service-entry'])[0];
+  assert.ok(entry, ownerText(tree));
+  const rows = ownerNodes(entry, node => node.props?.['data-service-address']);
+  assert.deepEqual(rows.map(row => row.props['data-service-address']), ['192.168.228.60', '10.207.0.2']);
+  const text = ownerText(entry);
+  assert.match(text, /http:\/\/192\.168\.228\.60:3080\/lan\//);
+  assert.match(text, /http:\/\/10\.207\.0\.2:3080\/lan\//);
+  assert.equal(ownerNodes(entry, node => node.props?.['data-service-address-current']).length, 1);
+});
 const ownerSnapshot = () => ({ user: ownerUser, projects: [], routes: [], admin: { users: [ownerUser], modelCatalog: [], routes: [] } });
 
 test('one account management menu supports archive, restore and confirmed deletion while preserving historical content selection', async t => {

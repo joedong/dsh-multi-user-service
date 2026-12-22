@@ -52,7 +52,7 @@ for i in $(seq 1 40); do
 done
 
 start_relay() {
-  nohup node "$ROOT/ops/relay.mjs" "$LAN_IP" "$PORT" > "$STATE/relay.log" 2>&1 &
+  nohup node "$ROOT/ops/relay.mjs" "$PORT" > "$STATE/relay.log" 2>&1 &
   echo $! > "$STATE/relay.pid"
 }
 start_relay

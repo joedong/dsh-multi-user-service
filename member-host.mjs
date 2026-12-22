@@ -7,7 +7,8 @@ import { MemberLimits, installMemberLimitAdmission, installMemberLimitPrompt } f
 import { BackupControl, installBackupAgent, installBackupModelGuard, installBackupOperationGuard } from './carrier/backup.mjs';
 import { Branding } from './carrier/branding.mjs';
 import { Administration, renameNativeSession } from './carrier/administration.mjs';
-import { memberEntry } from './runtime/member-entry.mjs';
+import { memberEntry, memberEntries } from './runtime/member-entry.mjs';
+import { localAddresses } from './runtime/local-addresses.mjs';
 import { requiresModelCatalog } from './runtime/model-catalog.mjs';
 import { AdministratorPreviews, installPreviewHistory, installPreviewFileScopes } from './carrier/admin-previews.mjs';
 import { installAdministratorDesktop } from './carrier/desktop.mjs';
@@ -249,7 +250,29 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
       modelVariants: () => catalog?.status().available ?? 0,
       onConfigured: origin => { if (origin !== memberOrigin) auth.addAliases([origin]); },
     }).start(await coreStore.load());
+    // Every address this host owns is a valid member entry: a member on the
+    // wired LAN, on Wi-Fi, or on a VPN network all reach the same service.
+    // The advertised URL stays single, but the carrier trusts all of them.
+    const detectedEntries = () => memberEntries({ ownerOrigin, memberOrigin: config.memberOrigin });
+    // The owner console lists every address this host owns, with the port the
+    // service actually answers on, so an operator can hand a member the entry
+    // that reaches them from their own network.
+    const localAddressSnapshot = () => {
+      const port = Number(new URL(ownerOrigin).port || (new URL(ownerOrigin).protocol === 'https:' ? 443 : 80));
+      const protocol = new URL(ownerOrigin).protocol.replace(':', '');
+      const entries = localAddresses();
+      let currentHost = '';
+      try { currentHost = new URL(setup.state.memberOrigin).hostname; } catch { currentHost = ''; }
+      return {
+        port,
+        protocol,
+        current: setup.state.memberOrigin,
+        addresses: entries.filter(row => !row.internal && row.scope !== 'loopback').map(row => ({ ...row, current: row.address === currentHost })),
+        entries: detectedEntries().map(origin => ({ origin, url: origin + '/lan/' })),
+      };
+    };
     auth = new MemberSessions({ core, origin: memberOrigin, ownerOrigin, aliases: [...new Set([...(config.memberAliases ?? []), setup.state.memberOrigin])].filter(origin => origin !== memberOrigin), onLogin: synchronizeHomes, authorizeUser: user => setup.authorizeUser(user) });
+    auth.setDetectedAliases(detectedEntries().filter(origin => origin !== memberOrigin));
     cleanup.push(() => auth.close());
     cleanup.push(ctx.remoteAccess.registerPolicy('lan-member', memberAccessPolicy(ownership, (userId, action) => { capabilities.assertEndpoint(userId, action); return true; }, principal => previews.bindings(principal))));
     const { scopeParentOf, createScope, scopeOf } = await import(pathToFileURL(resolveHostPackage('@deepseek-ai/dsh-scope')).href);
@@ -545,7 +568,9 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
       let current;
       try { current = memberEntry({ ownerOrigin, memberOrigin: config.memberOrigin }); } catch { return; }
       const nextOrigin = new URL(current).origin;
-      try { if (!auth.origins.has(new URL(nextOrigin).host)) auth.addAliases([nextOrigin]); } catch { return; }
+      // Keep every host address trusted, so a member on any local subnet or
+      // VPN network reaches the service even when the advertised address moved.
+      try { auth.setDetectedAliases(detectedEntries().filter(origin => origin !== memberOrigin)); } catch { /* keep the previous set */ }
       void setup.adoptOrigin(nextOrigin).then(changed => {
         if (changed) ctx.remoteAccess.invalidate();
       }).catch(() => {});
@@ -555,6 +580,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     cleanup.push(() => clearInterval(entryTimer));
     return { get memberOrigin() { return setup.state.memberOrigin; }, projects, auth, runtime, homes, ownership, homeSnapshot, validateAccess, updateHomeDirectory,
       setupSnapshot: () => setup.snapshot(), completeSetup: (request, caller) => setup.complete(request, caller), prepareRequest: request => setup.defaults(request),
+      localAddresses: () => localAddressSnapshot(),
       brandingSnapshot: () => branding.snapshot(), updateBranding: (request, caller) => branding.update(request, caller),
       updateLimits: (request, caller) => limits.update(request, caller),
       userDetails: result => ({ ...result, user: { ...result.user, limits: limits.snapshot(result.user.id) } }),

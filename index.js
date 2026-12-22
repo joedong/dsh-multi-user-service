@@ -157,7 +157,7 @@ export async function createHostIntegration(ctx, { mountMembers = mountMemberHos
         await awaitCurrent(() => members.accountChanged?.(args, result));
         if (args.action === 'status') {
           assertCurrent();
-          return { ...result, branding: members.brandingSnapshot?.(), memberUrl: members.memberOrigin + '/lan/', capabilities: { ...result.capabilities, ...members.projects.capabilities() }, configuredModelVariants: catalog?.status().available ?? 0 };
+          return { ...result, branding: members.brandingSnapshot?.(), memberUrl: members.memberOrigin + '/lan/', localAddresses: members.localAddresses?.(), capabilities: { ...result.capabilities, ...members.projects.capabilities() }, configuredModelVariants: catalog?.status().available ?? 0 };
         }
         if (args.action === 'snapshot') {
           const snapshot = members.homeSnapshot ? await awaitCurrent(() => members.homeSnapshot(result, args, () => awaitCurrent(() => service.execute(args, caller)))) : result;

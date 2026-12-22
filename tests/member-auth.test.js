@@ -103,3 +103,24 @@ test('expiry and close reject old sessions without persistence of token material
   await f.sessions.close();
   assert.throws(() => f.sessions.trust(f.headers), e => e.code === 'MEMBER_SERVICE_CLOSED');
 });
+
+test('every detected host address is a trusted member entry and follows the network', async () => {
+  const f = fixture({ origin: 'http://192.168.228.60:59844' });
+  const headers = await logged(f);
+  const alias = { ...headers, host: '10.0.0.5:59844', origin: 'http://10.0.0.5:59844' };
+  await assert.rejects(f.sessions.authenticate(alias), e => e.code === 'HOST_DENIED');
+  f.sessions.setDetectedAliases(['http://10.0.0.5:59844']);
+  assert.equal((await f.sessions.authenticate(alias, { mutation: true, csrf: CSRF })).user.id, MEMBER.id);
+  await assert.rejects(f.sessions.authenticate({ ...alias, origin: headers.origin }, { mutation: true, csrf: CSRF }), e => e.code === 'ORIGIN_DENIED');
+  // A detected address that disappears (DHCP change, VPN drop) loses authority.
+  f.sessions.setDetectedAliases([]);
+  await assert.rejects(f.sessions.authenticate(alias), e => e.code === 'HOST_DENIED');
+});
+
+test('an explicit operator alias is never dropped by address rediscovery', async () => {
+  const f = fixture({ origin: 'http://192.168.228.60:59844', aliases: ['http://team.example.test:59844'] });
+  f.sessions.setDetectedAliases(['http://10.0.0.5:59844']);
+  f.sessions.setDetectedAliases([]);
+  assert.ok(f.sessions.origins.has('team.example.test:59844'));
+  assert.equal(f.sessions.origins.has('10.0.0.5:59844'), false);
+});
