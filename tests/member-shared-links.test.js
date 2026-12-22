@@ -4,9 +4,10 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { listMemberWorkspaces } from '../carrier/workspaces.mjs';
-import { memberPathDenial, memberSessionCwd } from '../carrier/access.mjs';
+import { memberAccessPolicy, memberPathDenial, memberSessionCwd } from '../carrier/access.mjs';
 import { listSharedLinks, removeSharedLinks, sharedLinkName, sharedLinkPath, syncSharedLink } from '../runtime/shared-links.mjs';
 import { MemberSessions } from '../carrier/auth.mjs';
+import { LanService, MemoryStore } from '../core/service.js';
 
 const USER = 'usr_' + 'a'.repeat(32);
 
@@ -118,7 +119,6 @@ test('a read-only shared directory never grants write access', async t => {
 });
 
 test('an administrator grant reaches the member as a link and a published workspace', async t => {
-  const { LanService, MemoryStore } = await import('../core/service.js');
   const { MemberCapabilities } = await import('../carrier/capabilities.mjs');
   const f = await roots(t);
   const homeCapability = { allow: () => true };
@@ -145,4 +145,48 @@ test('an administrator grant reaches the member as a link and a published worksp
   assert.ok(published, 'the granted directory is published to the member');
   assert.equal(published.mode, 'read-write');
   assert.equal(published.path, sharedLinkPath(memberHome, f.shared));
+});
+
+test('only the granted shared directories become member workspaces, never the skill resources', async t => {
+  const { MemberCapabilities } = await import('../carrier/capabilities.mjs');
+  const f = await roots(t);
+  await mkdir(join(f.base, 'skills', 'demo-skill'), { recursive: true });
+  const skillDir = await realpath(join(f.base, 'skills', 'demo-skill'));
+  const homeCapability = { allow: () => true };
+  const core = new LanService({ store: new MemoryStore(), hostCapability: homeCapability });
+  await core.start();
+  t.after(() => core.close());
+  const password = 'synthetic granted directory verification';
+  const admin = await core.execute({ action: 'bootstrap', username: 'fixture-admin', displayName: 'Fixture', password }, { ownerBootstrap: true, audience: 'owner' });
+  const created = await core.execute({ action: 'admin.createUser', username: 'member1', displayName: 'Member', password,
+    access: { sharedDirectories: [{ path: f.shared, mode: 'read-write' }] } }, { token: admin.token, csrf: admin.csrf, audience: 'owner' });
+  const memberId = created.user.id;
+  const capabilities = new MemberCapabilities({ core, hostCapability: homeCapability,
+    ownership: { privateRoots: () => [], isMemberCwd: () => false }, ctx: {}, origins: { plugin: () => undefined }, protectedRoots: [], readonlyRoots: [] });
+  // The granted directory is a member project.
+  assert.deepEqual(capabilities.grantedDirectories(memberId), [{ path: f.shared, mode: 'read-write' }]);
+  // A skill resource directory is an input of the skill, not a member project.
+  const registry = { revision: 1 };
+  capabilities.skillResources.set(registry, new Map([[memberId, { revision: 1, paths: new Map([['demo-skill', skillDir]]) }]]));
+  assert.equal(capabilities.grantedDirectories(memberId).some(row => row.path === skillDir), false,
+    'a skill resource directory is never published as a member workspace');
+  assert.equal(capabilities.directories(memberId).some(row => row.path === skillDir), true,
+    'the execution boundary still resolves the skill resource');
+});
+
+test('the access policy lets a member start a session in their own workspace only', () => {
+  const policy = memberAccessPolicy({ sessionIdsOf: () => [], ownerOf: () => undefined }, () => true, () => [], () => ['ws_own', 'ws_shared']);
+  const bindings = policy.bindings({ kind: 'lan-member', userId: 'usr_' + 'a'.repeat(32) });
+  const workspace = bindings.find(row => row.resource?.kind === 'workspace');
+  assert.ok(workspace, 'the member policy binds the workspace resource');
+  assert.deepEqual(workspace.role.actions, ['session/create', 'workspace/insertBefore']);
+  assert.deepEqual(workspace.condition({ resource: { kind: 'workspace', id: 'ws_own' } }), { kind: 'allow' });
+  assert.deepEqual(workspace.condition({ resource: { kind: 'workspace', id: 'ws_shared' } }), { kind: 'allow' });
+  assert.deepEqual(workspace.condition({ resource: { kind: 'workspace', id: 'ws_foreign' } }), { kind: 'deny', reason: 'member-resource-not-owned' });
+});
+
+test('a member without any workspace gets no workspace binding', () => {
+  const policy = memberAccessPolicy({ sessionIdsOf: () => [], ownerOf: () => undefined }, () => true, () => [], () => []);
+  const bindings = policy.bindings({ kind: 'lan-member', userId: 'usr_' + 'a'.repeat(32) });
+  assert.equal(bindings.some(row => row.resource?.kind === 'workspace'), false);
 });

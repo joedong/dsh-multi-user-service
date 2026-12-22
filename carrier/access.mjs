@@ -309,7 +309,7 @@ export function memberSessionCwd({ memberRoot, requested, sharedLinks = [] }) {
  * user id, and no policy state ever names another user's resource.
  * @param ownership - a started {@link MemberOwnership}.
  */
-export function memberAccessPolicy(ownership, allows = () => true, previewBindings = () => []) {
+export function memberAccessPolicy(ownership, allows = () => true, previewBindings = () => [], workspaceIds = () => []) {
   return {
     bindings(principal) {
       if (principal?.kind !== 'lan-member' || typeof principal.userId !== 'string') return [];
@@ -318,6 +318,21 @@ export function memberAccessPolicy(ownership, allows = () => true, previewBindin
         role: { name: 'member-create', resource: { kind: 'global' }, actions: MEMBER_GLOBAL_ACTIONS.filter(allowed) },
         resource: { kind: 'global' },
       }];
+      // The member's own projects and the shared directories the administrator
+      // granted are real workspaces for this account. The sidebar asks the
+      // access policy whether this member may start a Session in one of them;
+      // without a Workspace binding the row offers no New Session action.
+      const ownWorkspaces = workspaceIds(principal.userId) ?? [];
+      if (ownWorkspaces.length) {
+        bindings.push({
+          role: { name: 'member-workspace', resource: { kind: 'workspace' }, actions: ['session/create', 'workspace/insertBefore'].filter(allowed) },
+          resource: { kind: 'workspace' },
+          condition({ resource, args }) {
+            const id = resource?.id ?? args?.workspaceId ?? args?.request?.workspaceId ?? args?.id;
+            return typeof id === 'string' && ownWorkspaces.includes(id) ? { kind: 'allow' } : { kind: 'deny', reason: 'member-resource-not-owned' };
+          },
+        });
+      }
       // Native subagent control has no gateway resource annotation. Bind only
       // these two calls, conditioned on BOTH durable addresses belonging to the
       // caller; the native service still verifies the exact parent relation.

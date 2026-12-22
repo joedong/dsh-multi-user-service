@@ -73,6 +73,18 @@ export class MemberCapabilities {
     if (!preset) denied();
     return preset.id;
   }
+  /** The shared directories the administrator granted to this account.
+   *
+   * These are the directories an operator chose on purpose. The Skill
+   * resource directories that `directories()` also resolves are inferred from
+   * the granted Skills and are never published as member projects: they are
+   * tool inputs, not places the member works in. */
+  grantedDirectories(userId) {
+    const policy = this.policy(userId);
+    if (!policy.files) return [];
+    return resolveSharedDirectories(policy.sharedDirectories.map(row => ({ path: row.path, mode: row.mode })),
+      { protectedRoots: [...this.protectedRoots, ...this.ownership.privateRoots()], readonlyRoots: this.readonlyRoots });
+  }
   directories(userId) {
     const policy = this.policy(userId);
     if (!policy.files) return [];

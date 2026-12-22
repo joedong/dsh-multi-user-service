@@ -178,7 +178,7 @@ export async function createMemberCarrier(ctx, { auth, frontendDist, memberOrigi
     home: await memberHome(current),
     userId: current.user.id,
     sessions: typeof ownership?.entriesOf === 'function' ? ownership.entriesOf(current.user.id) : [],
-    sharedDirectories: typeof capabilities?.directories === 'function' ? capabilities.directories(current.user.id) : [],
+    sharedDirectories: typeof capabilities?.grantedDirectories === 'function' ? capabilities.grantedDirectories(current.user.id) : [],
   });
   const notifyWorkspaces = (userId, frame) => { for (const listener of workspaceListeners.get(userId) ?? []) { try { listener(frame); } catch { /* one dropped listener must not stop the rest */ } } };
   // The shared-directory links a member may open as a project. Only the
@@ -186,7 +186,7 @@ export async function createMemberCarrier(ctx, { auth, frontendDist, memberOrigi
   // from this list and its session cwd can no longer be requested.
   const memberSharedLinks = async current => {
     const home = await memberHome(current);
-    const granted = typeof capabilities?.directories === 'function' ? capabilities.directories(current.user.id) : [];
+    const granted = typeof capabilities?.grantedDirectories === 'function' ? capabilities.grantedDirectories(current.user.id) : [];
     const rows = [];
     for (const row of granted) {
       if (typeof row?.path !== 'string' || row.path === '') continue;
