@@ -72,7 +72,10 @@ export function setMemberSessionArchived({ home, sessionId, archived }) {
   return task;
 }
 
-const idOf = (userId, projectId) => `ws_${createHash('sha256').update(`${userId}\u0000${projectId}`).digest('hex').slice(0, 16)}`;
+/** The stable identity of one member project. The access policy uses the same
+ * scheme, so a Workspace grant names exactly the row the member sees. */
+export const memberWorkspaceId = (userId, projectId) => `ws_${createHash('sha256').update(`${userId}\u0000${projectId}`).digest('hex').slice(0, 16)}`;
+const idOf = memberWorkspaceId;
 
 const titleOf = value => (typeof value === 'string' && value.trim() !== '' && value.trim().length <= TITLE_MAX ? value.trim() : null);
 

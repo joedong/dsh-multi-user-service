@@ -174,15 +174,17 @@ test('only the granted shared directories become member workspaces, never the sk
     'the execution boundary still resolves the skill resource');
 });
 
-test('the access policy lets a member start a session in their own workspace only', () => {
+test('the access policy grants one workspace resource per member project', () => {
   const policy = memberAccessPolicy({ sessionIdsOf: () => [], ownerOf: () => undefined }, () => true, () => [], () => ['ws_own', 'ws_shared']);
   const bindings = policy.bindings({ kind: 'lan-member', userId: 'usr_' + 'a'.repeat(32) });
-  const workspace = bindings.find(row => row.resource?.kind === 'workspace');
-  assert.ok(workspace, 'the member policy binds the workspace resource');
-  assert.deepEqual(workspace.role.actions, ['session/create', 'workspace/insertBefore']);
-  assert.deepEqual(workspace.condition({ resource: { kind: 'workspace', id: 'ws_own' } }), { kind: 'allow' });
-  assert.deepEqual(workspace.condition({ resource: { kind: 'workspace', id: 'ws_shared' } }), { kind: 'allow' });
-  assert.deepEqual(workspace.condition({ resource: { kind: 'workspace', id: 'ws_foreign' } }), { kind: 'deny', reason: 'member-resource-not-owned' });
+  const workspaces = bindings.filter(row => row.resource?.kind === 'workspace');
+  assert.deepEqual(workspaces.map(row => row.resource.id), ['ws_own', 'ws_shared']);
+  // A Workspace resource without an id is not a resource: the access snapshot
+  // publishes one grant per resource identity, so each Workspace needs its own.
+  for (const row of workspaces) {
+    assert.deepEqual(row.role.actions, ['session/create', 'workspace/insertBefore']);
+    assert.equal(typeof row.resource.id, 'string');
+  }
 });
 
 test('a member without any workspace gets no workspace binding', () => {

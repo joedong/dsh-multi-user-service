@@ -478,7 +478,8 @@ test('large session catalogs evaluate each action once per check and immediately
     assert.ok(bindings.some(binding => binding.resource.id === id && binding.role.actions.includes('workspaceFiles/list')));
   }
   assert.equal(calls.get('workspaceFiles/list'), ids.length);
-  assert.equal([...calls.values()].reduce((a, b) => a + b, 0), ids.length * (MEMBER_GLOBAL_ACTIONS.length + MEMBER_SESSION_ACTIONS.length + 2));
+  // Every Session binding adds the two Workspace actions to the evaluation.
+  assert.equal([...calls.values()].reduce((a, b) => a + b, 0), ids.length * (MEMBER_GLOBAL_ACTIONS.length + MEMBER_SESSION_ACTIONS.length + 2 + 2));
 
   blocked.add('workspaceFiles/list');
   blocked.add('terminal/list');

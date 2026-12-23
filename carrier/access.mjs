@@ -184,9 +184,14 @@ export async function memberPathDenial(exec, cwd, { realpath, sharedDirectories 
   // shared directory that is no longer granted is not the member's own
   // directory either, so the access ends with the grant.
   const granted = sharedDirectories.find(row => row?.path === cwd);
-  const own = memberRoot !== null && (cwd === memberRoot || cwd.startsWith(memberRoot + '/'));
+  // Without a known member root the conversation directory is the member's
+  // own, which is how this check behaved before shared directories existed.
+  const own = memberRoot === null || cwd === memberRoot || cwd.startsWith(memberRoot + '/');
   if (!own && granted === undefined) return denied;
-  const ranges = [{ path: cwd, mode: granted === undefined ? 'read-write' : granted.mode === 'read-write' ? 'read-write' : 'read-only' }, ...shared].sort((a, b) => b.path.length - a.path.length);
+  // The conversation directory is writable when it is the member's own
+  // directory, and keeps the grant's mode when it is a shared directory.
+  const cwdMode = granted === undefined ? (own ? 'read-write' : 'read-only') : granted.mode === 'read-write' ? 'read-write' : 'read-only';
+  const ranges = [{ path: cwd, mode: cwdMode }, ...shared].sort((a, b) => b.path.length - a.path.length);
   const paths = memberToolPaths(exec.arguments, cwd, ranges.map(row => row.path));
   if (paths === null) return denied;
   let root;
@@ -205,7 +210,11 @@ export async function memberPathDenial(exec, cwd, { realpath, sharedDirectories 
     }
     const resolvedRoot = range.path === cwd ? root : range.path;
     if (real === null || (real !== resolvedRoot && !real.startsWith(`${resolvedRoot}/`))) return denied;
-    const realRange = ranges.find(row => real === row.path || real.startsWith(row.path + '/'));
+    // The conversation directory is compared in its canonical spelling: on
+    // macOS the temporary directory resolves to /private/var, so the raw path
+    // never matches the canonical one.
+    const realRange = ranges.find(row => real === row.path || real.startsWith(row.path + '/')
+      || row.path === cwd && (real === root || real.startsWith(`${root}/`)));
     if (['write', 'edit'].includes(exec.name) && realRange?.mode !== 'read-write') return denied;
     // A read-only shared directory never grants write access, whatever the
     // conversation working directory says.
@@ -321,16 +330,16 @@ export function memberAccessPolicy(ownership, allows = () => true, previewBindin
       // The member's own projects and the shared directories the administrator
       // granted are real workspaces for this account. The sidebar asks the
       // access policy whether this member may start a Session in one of them;
-      // without a Workspace binding the row offers no New Session action.
-      const ownWorkspaces = workspaceIds(principal.userId) ?? [];
-      if (ownWorkspaces.length) {
+      // without a Workspace grant the row offers no New Session action.
+      // A Workspace grant names one Workspace: the access snapshot publishes
+      // one grant per resource identity, and a Workspace without an id is not
+      // a resource at all.
+      const workspaceActions = ['session/create', 'workspace/insertBefore'].filter(allowed);
+      for (const workspaceId of workspaceIds(principal.userId) ?? []) {
+        if (typeof workspaceId !== 'string' || workspaceId === '') continue;
         bindings.push({
-          role: { name: 'member-workspace', resource: { kind: 'workspace' }, actions: ['session/create', 'workspace/insertBefore'].filter(allowed) },
-          resource: { kind: 'workspace' },
-          condition({ resource, args }) {
-            const id = resource?.id ?? args?.workspaceId ?? args?.request?.workspaceId ?? args?.id;
-            return typeof id === 'string' && ownWorkspaces.includes(id) ? { kind: 'allow' } : { kind: 'deny', reason: 'member-resource-not-owned' };
-          },
+          role: { name: 'member-workspace', resource: { kind: 'workspace', id: workspaceId }, actions: workspaceActions },
+          resource: { kind: 'workspace', id: workspaceId },
         });
       }
       // Native subagent control has no gateway resource annotation. Bind only
@@ -432,6 +441,19 @@ export class MemberOwnership {
       const segment = '/' + entry.userId, at = entry.cwd.indexOf(segment + '/');
       return [at < 0 ? entry.cwd : entry.cwd.slice(0, at + segment.length)];
     }))];
+  }
+
+  /** The private home of one account, read synchronously from the ownership
+   * map. The access policy answers without awaiting, so the home a member's
+   * workspaces live in has to be reachable here. */
+  homeOf(userId) {
+    if (!USER_ID.test(userId ?? '')) return undefined;
+    for (const entry of [...Object.values(this.#state.sessions), ...Object.values(this.#state.projects)]) {
+      if (entry.userId !== userId || !entry.cwd) continue;
+      const segment = '/' + userId, at = entry.cwd.indexOf(segment + '/');
+      if (at >= 0) return entry.cwd.slice(0, at + segment.length);
+    }
+    return undefined;
   }
 
   /** Recorded project cwds of one user. */

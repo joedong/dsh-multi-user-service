@@ -9,7 +9,7 @@ import { Branding } from './carrier/branding.mjs';
 import { Administration, renameNativeSession } from './carrier/administration.mjs';
 import { memberEntry, memberEntries } from './runtime/member-entry.mjs';
 import { localAddresses } from './runtime/local-addresses.mjs';
-import { listSharedLinks, removeSharedLinks, sharedLinkPath, syncSharedLink } from './runtime/shared-links.mjs';
+import { listSharedLinks, removeSharedLinks, sharedLinkPath, sharedProjectId, syncSharedLink } from './runtime/shared-links.mjs';
 import { requiresModelCatalog } from './runtime/model-catalog.mjs';
 import { AdministratorPreviews, installPreviewHistory, installPreviewFileScopes } from './carrier/admin-previews.mjs';
 import { installAdministratorDesktop } from './carrier/desktop.mjs';
@@ -24,7 +24,7 @@ import { mountMemberCarrier } from './carrier/member.mjs';
 import { installMemberTerminals } from './carrier/execution.mjs';
 import { createMemberBoundary, installMemberBoundary, memberHome, memberSourceIsolated } from './carrier/member-boundary.mjs';
 import { MemberAttachmentAccess } from './carrier/attachments.mjs';
-import { listMemberWorkspaces, readMemberAttachments } from './carrier/workspaces.mjs';
+import { listMemberWorkspaces, memberWorkspaceId, readMemberAttachments } from './carrier/workspaces.mjs';
 import { MemberOwnership, memberAccessPolicy, memberToolAllow, memberPathDenial } from './carrier/access.mjs';
 import { MemberCapabilities, installMemberScheduleAdmission } from './carrier/capabilities.mjs';
 import { installMemberSkills, installMemberSkillScopes } from './carrier/skills.mjs';
@@ -128,6 +128,9 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
         kept.push(sharedLinkPath(home.path, row.path));
       }
       await removeSharedLinks(home.path, { keep: kept });
+      // The member's workspace set changed, so the access snapshot that names
+      // those workspaces is recomputed and pushed to the open member pages.
+      ctx.remoteAccess.invalidate();
       return granted;
     };
     ownership = await new MemberOwnership({ store: await open(prefix + '_ownership') }).start();
@@ -293,7 +296,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
         entries: detectedEntries().map(origin => ({ origin, url: origin + '/lan/' })),
       };
     };
-    auth = new MemberSessions({ core, origin: memberOrigin, ownerOrigin, aliases: [...new Set([...(config.memberAliases ?? []), setup.state.memberOrigin])].filter(origin => origin !== memberOrigin), onLogin: async (caller, user) => { await synchronizeHomes(); await synchronizeSharedLinks(user?.id); await refreshWorkspaceIds(user?.id); }, authorizeUser: user => setup.authorizeUser(user) });
+    auth = new MemberSessions({ core, origin: memberOrigin, ownerOrigin, aliases: [...new Set([...(config.memberAliases ?? []), setup.state.memberOrigin])].filter(origin => origin !== memberOrigin), onLogin: async (caller, user) => { await synchronizeHomes(); await synchronizeSharedLinks(user?.id); }, authorizeUser: user => setup.authorizeUser(user) });
     auth.setDetectedAliases(detectedEntries().filter(origin => origin !== memberOrigin));
     cleanup.push(() => auth.close());
     // The workspace ids this member may act on: their own project directories
@@ -301,18 +304,23 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     // asks the access policy for these before offering a New Session action on
     // a workspace row. The access policy answers synchronously, so the set is
     // refreshed from the filesystem and read from this cache.
-    const workspaceIdCache = new Map();
-    const refreshWorkspaceIds = async userId => {
-      try {
-        const home = await homes.own(userId);
-        if (!home?.path) { workspaceIdCache.set(userId, new Set()); return; }
-        const rows = await listMemberWorkspaces({ home: home.path, userId,
-          sessions: ownership.entriesOf(userId),
-          sharedDirectories: capabilities.grantedDirectories(userId) });
-        workspaceIdCache.set(userId, new Set(rows.map(row => row.workspaceId)));
-      } catch { /* an unknown member keeps no workspace */ }
+    // The access snapshot is recomputed whenever a grant changes, so the
+    // workspace ids are read from the current state every time they are asked
+    // for. Nothing is cached here.
+    // The access policy answers synchronously, so the workspace ids are
+    // computed from the ownership map and the current grants, not from an
+    // awaited directory listing. A shared directory is a member project with
+    // the same id scheme the workspace projection uses.
+    const memberWorkspaceIds = userId => {
+      const ids = new Set();
+      for (const entry of ownership.entriesOf(userId)) {
+        const segment = '/' + userId, at = entry.cwd?.indexOf(segment + '/') ?? -1;
+        if (at < 0) continue;
+        ids.add(memberWorkspaceId(userId, entry.cwd.slice(at + segment.length + 1).split('/')[0]));
+      }
+      for (const row of capabilities.grantedDirectories(userId)) ids.add(memberWorkspaceId(userId, sharedProjectId(row.path)));
+      return [...ids];
     };
-    const memberWorkspaceIds = userId => [...(workspaceIdCache.get(userId) ?? [])];
     cleanup.push(ctx.remoteAccess.registerPolicy('lan-member', memberAccessPolicy(ownership, (userId, action) => { capabilities.assertEndpoint(userId, action); return true; }, principal => previews.bindings(principal), memberWorkspaceIds)));
     const { scopeParentOf, createScope, scopeOf } = await import(pathToFileURL(resolveHostPackage('@deepseek-ai/dsh-scope')).href);
     const presetSkills = ctx.inject(['agentPresets'], child => installMemberSkillScopes(child.get('agentPresets'), {
@@ -502,7 +510,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
         await Promise.all(projects.state.projects.filter(entry => affected.has(entry.userId)).map(entry => projects.stop(entry.projectId)));
         // The shared-directory grants may have changed: the member's links
         // follow them, so a revoked grant loses its link right away.
-        await Promise.all([...affected].map(async userId => { await synchronizeSharedLinks(userId); await refreshWorkspaceIds(userId); }));
+        await Promise.all([...affected].map(async userId => { await synchronizeSharedLinks(userId); }));
         ctx.remoteAccess.invalidate();
         ctx.get('permissionPresets')?.emitCatalogChanged();
       }
@@ -517,7 +525,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
         if (args.action !== 'admin.updateUser' || args.disabled === true || result.roleChanged === true) await auth.revokeUser(userId);
         const affected = projects.state.projects.filter(entry => entry.userId === userId);
         await Promise.all(affected.map(entry => projects.stop(entry.projectId)));
-        if (args.action === 'admin.updateUser' || args.action === 'admin.deleteUser' || args.action === 'admin.archiveUser') { await synchronizeSharedLinks(userId); await refreshWorkspaceIds(userId); }
+        if (args.action === 'admin.updateUser' || args.action === 'admin.deleteUser' || args.action === 'admin.archiveUser') { await synchronizeSharedLinks(userId); }
         ctx.remoteAccess.invalidate();
         ctx.get('permissionPresets')?.emitCatalogChanged();
       }
