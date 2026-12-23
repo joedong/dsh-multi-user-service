@@ -116,11 +116,24 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     // inside its own home. The link set follows the current grant: a revoked
     // grant loses its link, and a grant whose source directory disappeared
     // loses it too, so the member never sees a project it may not open.
+    // The directories the administrator shared are not private roots, so
+    // the ownership map keeps them out of its protected paths.
+    const refreshSharedRoots = async () => {
+      const state = await coreStore.load();
+      const roots = [];
+      for (const user of state?.users ?? []) {
+        for (const row of user.access?.sharedDirectories ?? []) if (typeof row?.path === 'string') roots.push(row.path);
+      }
+      ownership.sharedRoots(roots);
+    };
     const synchronizeSharedLinks = async userId => {
       const user = userId ? (await coreStore.load())?.users?.find(row => row.id === userId) : null;
-      const rows = user ? capabilities.grantedDirectories(user.id) : [];
       const home = user ? await homes.own(user.id) : null;
       if (!home?.path) return [];
+      // The shared directories leave the private roots first: a grant must not
+      // be refused for overlapping with the conversation it produced.
+      await refreshSharedRoots();
+      const rows = user ? capabilities.grantedDirectories(user.id) : [];
       const granted = rows.filter(row => typeof row?.path === 'string' && row.path !== '');
       const kept = [];
       for (const row of granted) {
@@ -135,6 +148,7 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     };
     ownership = await new MemberOwnership({ store: await open(prefix + '_ownership') }).start();
     cleanup.push(() => ownership.close());
+    await refreshSharedRoots();
     projects = nativeMemberSessions({ ctx, ownership, runtime });
     const models = new MemberModels({ core, hostCapability, ownership, ctx });
     const runtimePaths = [process.execPath, resolve(dirname(resolveHostPackage('@deepseek-ai/dsh/package.json')), '../..')];
@@ -143,6 +157,9 @@ export async function mountMemberHost(ctx, { core, coreStore, hostCapability, up
     const origins = ctx.get('lanToolOrigins');
     if (!origins) throw new Error('Native tool registration origins are unavailable');
     const capabilities = new MemberCapabilities({ core, hostCapability, ownership, ctx, origins, protectedRoots, readonlyRoots: runtimePaths });
+    // Every account's links follow the current grants at startup too, so a
+    // member sees its shared directories without signing in again.
+    for (const user of (await coreStore.load())?.users ?? []) await synchronizeSharedLinks(user.id);
     const browserAccess = ctx.inject(['workspaceBrowser'], child => child.effect(() => child.workspaceBrowser.registerAccess(browserAuthorization({ core, capabilities, ownership, plugin: child.workspaceBrowser.pluginId }))));
     cleanup.push(() => browserAccess.dispose());
     const operateBrowser = async (request, caller) => {

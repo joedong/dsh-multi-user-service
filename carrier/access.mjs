@@ -385,6 +385,7 @@ const emptyState = () => ({ sessions: {}, projects: {} });
 export class MemberOwnership {
   #store;
   #state = emptyState();
+  #sharedRoots = new Set();
   #queue = Promise.resolve();
 
   constructor({ store }) {
@@ -436,11 +437,22 @@ export class MemberOwnership {
   }
 
   privateRoots() {
-    return [...new Set([...Object.values(this.#state.sessions), ...Object.values(this.#state.projects)].flatMap(entry => {
+    const roots = [...new Set([...Object.values(this.#state.sessions), ...Object.values(this.#state.projects)].flatMap(entry => {
       if (!entry.cwd) return [];
       const segment = '/' + entry.userId, at = entry.cwd.indexOf(segment + '/');
       return [at < 0 ? entry.cwd : entry.cwd.slice(0, at + segment.length)];
     }))];
+    // A directory the administrator shared with an account is not that
+    // account's private root, even when a conversation runs inside it. The
+    // shared grant would otherwise overlap its own protected path and the
+    // grant would be refused.
+    return roots.filter(root => !this.#sharedRoots.has(root));
+  }
+
+  /** The directories the administrator granted to accounts. */
+  sharedRoots(values) {
+    this.#sharedRoots = new Set((values ?? []).filter(value => typeof value === 'string' && value !== ''));
+    return this.#sharedRoots;
   }
 
   /** The private home of one account, read synchronously from the ownership

@@ -192,3 +192,16 @@ test('a member without any workspace gets no workspace binding', () => {
   const bindings = policy.bindings({ kind: 'lan-member', userId: 'usr_' + 'a'.repeat(32) });
   assert.equal(bindings.some(row => row.resource?.kind === 'workspace'), false);
 });
+
+test('a shared directory is not a private root, so its own grant is not refused', async () => {
+  const { MemberOwnership } = await import('../carrier/access.mjs');
+  const store = { load: async () => ({ sessions: {}, projects: { 'usr_x/workspace': { userId: 'usr_' + 'a'.repeat(32), projectId: 'workspace', cwd: '/srv/members/usr_' + 'a'.repeat(32) + '/workspace', at: 1 } } }), save: async () => {} };
+  const ownership = await new MemberOwnership({ store }).start();
+  const shared = '/srv/shared/chat';
+  // A conversation runs inside the shared directory.
+  await ownership.record({ userId: 'usr_' + 'a'.repeat(32), sessionId: 'ses_' + 'b'.repeat(32), projectId: 'shared-chat', cwd: shared, home: '/srv/members/usr_' + 'a'.repeat(32) });
+  assert.ok(ownership.privateRoots().includes(shared), 'before the grant the directory looks private');
+  ownership.sharedRoots([shared]);
+  assert.equal(ownership.privateRoots().includes(shared), false, 'a granted shared directory is not a private root');
+  assert.ok(ownership.privateRoots().some(root => root.endsWith('usr_' + 'a'.repeat(32))), 'the account home stays private');
+});
