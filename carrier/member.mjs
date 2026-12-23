@@ -9,6 +9,7 @@ import { memberLoginDocument, LOGIN_CSP } from './login-document.mjs';
 import { mountAdministratorEntry } from './administrator-entry.mjs';
 import { assertServicePluginChange, servicePluginInventory } from './plugin-management.mjs';
 import { memberBootRows, memberClientGraph, isBootRow, renderMemberIndexInjections } from './member-boot.mjs';
+import { clientModulesOfUrl, isMemberClientModule, neutralClientBundle, neutralClientRegistration } from './member-client-modules.mjs';
 import { memberPath, memberSessionCwd, memberSettingsChangeAllowed } from './access.mjs';
 import { sharedLinkName } from '../runtime/shared-links.mjs';
 import { createMemberWorkspace, listMemberDirectory, listMemberWorkspaces, nextSessionDirectory, readArchivedSessions, renameMemberWorkspace, setMemberSessionArchived } from './workspaces.mjs';
@@ -898,11 +899,27 @@ async function dispatchApi(request, url, endpoint, current, peer) {
         const response = await ctx.clientModules.fetchBundle(canonical(request, url));
         if (response.ok && /(?:java|ecma)script/i.test(response.headers.get('content-type') || '') && request.method !== 'HEAD') {
           const source = await response.text();
-          if (source.includes("id: '@sunbigfly/dsh-multi-user-service'") && !/id\s*:\s*['"]@sunbigfly\/dsh-multi-user-service\/member-client['"]/.test(source)) {
+          // A member page never mounts the client module of a third-party
+          // plugin. The bundle that carries only that module is answered with
+          // an empty registration, so none of its code runs and the page shows
+          // no entry for it.
+          const addressed = clientModulesOfUrl(path + (url.search ?? ''));
+          let neutral = neutralClientBundle(source, isMemberClientModule);
+          if (addressed.length > 0 && addressed.every(id => !isMemberClientModule(id))) {
+            // The bundle carries only third-party modules: none of its code
+            // runs in the member browser.
+            neutral = addressed.map(id => neutralClientRegistration(id)).join('\n');
+          }
+          if (neutral.includes("id: '@sunbigfly/dsh-multi-user-service'") && !/id\s*:\s*['"]@sunbigfly\/dsh-multi-user-service\/member-client['"]/.test(neutral)) {
             const memberSource = await readFile(fileURLToPath(new URL('../native-client.js', import.meta.url)), 'utf8');
             const headers = new Headers(response.headers); headers.delete('content-length'); headers.delete('etag');
             headers.set('cache-control', 'no-store, private');
-            return new Response(memberSource + '\n' + source, { status: response.status, headers });
+            return new Response(memberSource + '\n' + neutral, { status: response.status, headers });
+          }
+          if (neutral !== source) {
+            const headers = new Headers(response.headers); headers.delete('content-length'); headers.delete('etag');
+            headers.set('cache-control', 'no-store, private');
+            return new Response(neutral, { status: response.status, headers });
           }
           return new Response(source, { status: response.status, headers: response.headers });
         }

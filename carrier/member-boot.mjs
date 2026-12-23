@@ -11,6 +11,8 @@
  * and every URL is relative to the member origin prefix `/lan/`.
  */
 
+import { isMemberClientModule } from './member-client-modules.mjs';
+
 /** Package id whose client bundle supplies the module-system implementation. */
 export const CLIENT_MODULES_ID = '@deepseek-ai/dsh-client-modules';
 
@@ -77,18 +79,20 @@ const OWNER_CLIENT_MODULES = new Set([
   '@deepseek-ai/dsh-client-ui-open-in-app',
 ]);
 
-/** Omit features that manage Host applications or execute Host plugins.
+/** Omit features that manage Host applications or execute Host plugins, and
+ * omit the client modules of third-party plugins.
  * Combo bundles can still register their factories, but the member Loader must
  * not mount them. Keep the Host graph unchanged for the owner's document.
  */
 export function memberClientGraph(graph, administrator = false) {
   if (administrator) return graph;
+  const omitted = entry => OWNER_CLIENT_MODULES.has(entry.id) || !isMemberClientModule(entry.id);
   return {
     ...graph,
-    entries: graph.entries.filter(entry => !OWNER_CLIENT_MODULES.has(entry.id)),
+    entries: graph.entries.filter(entry => !omitted(entry)),
     batches: graph.batches.map(batch => ({
       ...batch,
-      entries: batch.entries.filter(id => !OWNER_CLIENT_MODULES.has(id)),
+      entries: batch.entries.filter(id => !OWNER_CLIENT_MODULES.has(id) && isMemberClientModule(id)),
     })).filter(batch => batch.entries.length > 0),
   };
 }
