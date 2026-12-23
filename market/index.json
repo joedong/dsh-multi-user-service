@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "title": {
+    "zh": "DSH 多用户服务",
+    "en": "DSH Multi-User Service"
+  },
+  "description": {
+    "zh": "在公司或团队服务器上运行一套 DSH，供多人通过浏览器登录使用。管理员统一管理账号、权限、会话、文件与用量；模型、工具和执行能力全部沿用 DSH。",
+    "en": "Share one DSH server with your team. Manage member accounts, permissions, conversations, files and usage while using native DSH models, tools and execution."
+  },
+  "plugins": [
+    {
+      "name": "@sunbigfly/dsh-multi-user-service",
+      "title": {
+        "zh": "DSH 多用户服务",
+        "en": "DSH Multi-User Service"
+      },
+      "description": {
+        "zh": "在公司或团队服务器上运行一套 DSH，供多人通过浏览器登录使用。管理员统一管理账号、权限、会话、文件与用量；模型、工具和执行能力全部沿用 DSH。",
+        "en": "Share one DSH server with your team. Manage member accounts, permissions, conversations, files and usage while using native DSH models, tools and execution."
+      },
+      "icon": "https://raw.githubusercontent.com/joedong/dsh-multi-user-service/main/assets/logo-icon.png",
+      "author": "joedong",
+      "homepage": "https://github.com/sunbigfly/dsh-multi-user-service#readme",
+      "repository": {
+        "url": "https://github.com/joedong/dsh-multi-user-service"
+      },
+      "metadata": {
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "multi-user",
+          "team",
+          "permissions",
+          "self-hosted"
+        ]
+      },
+      "versions": [
+        {
+          "version": "0.1.1",
+          "publishTimestamp": 1798024565,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/joedong/dsh-multi-user-service.git",
+            "commit": "7e638925234832574823d4f33f0a1a4e82f303cd"
+          },
+          "engines": {
+            "dsh": "0.3.0-rc.4"
+          }
+        }
+      ]
+    }
+  ]
+}
